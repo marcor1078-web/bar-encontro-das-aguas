@@ -588,6 +588,11 @@ let suppressBroadcast = false;
 let deferredInstallPrompt = null;
 let searchRenderTimer = null;
 let onlineSalesRefreshInProgress = false;
+let onlineSalesRefreshPromise = null;
+let onlineSalesRefreshQueuedOptions = null;
+let lastOperationalRefreshAt = 0;
+let operationalRefreshRenderPending = false;
+const onlineSalesHistoryLoadedFor = new Set();
 let cashCloseInProgress = false;
 let automaticCashOpeningInProgress = false;
 let automaticCashLastCloudRefreshAt = 0;
@@ -1093,7 +1098,9 @@ function setView(view) {
   categoryFilter = "Todos";
   if (view !== "stock") stockSortMode = "default";
   renderApp();
-  if (["sales", "cash", "reports"].includes(view) && isOnlineSession()) void refreshSalesFromCloud({ silent: true });
+  if (["dashboard", "sales", "cash", "reports"].includes(view) && isOnlineSession()) {
+    void refreshOperationalView({ force: true });
+  }
   if (["pos", "sales", "cash"].includes(view) && !mercadoPagoPointStatus.checked) {
     loadMercadoPagoPointStatus(true).then(() => renderApp());
   }
@@ -1222,8 +1229,8 @@ function realtimeInteractionLocked() {
   return Boolean(
     currentModal ||
       connectionState.syncing ||
-      cart.length ||
-      tableCheckout ||
+      (currentView === "pos" && cart.length) ||
+      (currentView === "tables" && tableCheckout) ||
       document.querySelector('form[data-submitting="true"], [aria-busy="true"]'),
   );
 }
@@ -1285,7 +1292,7 @@ async function flushRealtimeUpdates() {
     if (areas.has("clients")) await loadOnlineClientsData();
     if (areas.has("sales")) await loadOnlineSalesData({ recent: true });
     else if (areas.has("kitchen")) await loadOnlineKitchenData();
-    if (areas.has("cash")) await loadOnlineCashData();
+    if (areas.has("cash")) await loadOnlineCashData({ recent: true });
     if (areas.has("suppliers")) await loadOnlineSupplierData();
     realtimeLastUpdateAt = new Date().toISOString();
     saveState();
@@ -4017,15 +4024,22 @@ async function loadSaleItemsForSaleIds(saleIds = []) {
   return { data: rows, error: null };
 }
 
-async function loadRecentOnlineSalesRows(days = 21) {
+async function loadRecentOnlineSalesRows(days = 35) {
   const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
-  const result = await supabaseClient
-    .from("sales")
-    .select("*")
-    .gte("created_at", since)
-    .order("created_at", { ascending: true })
-    .limit(1500);
-  return { ...result, since };
+  const rows = [];
+  const pageSize = 500;
+  for (let offset = 0; ; offset += pageSize) {
+    const result = await supabaseClient
+      .from("sales")
+      .select("*")
+      .gte("created_at", since)
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
+      .range(offset, offset + pageSize - 1);
+    if (result.error) return { ...result, since };
+    rows.push(...(result.data || []));
+    if ((result.data || []).length < pageSize) return { data: rows, error: null, since };
+  }
 }
 
 async function loadOnlineSalesData({ recent = false, includeKitchen = true } = {}) {
@@ -4062,6 +4076,7 @@ async function loadOnlineSalesData({ recent = false, includeKitchen = true } = {
     : [];
   state.sales = [...preservedSales, ...onlineSales, ...pendingLocalSales.filter((sale) => !onlineSaleIds.has(sale.id))]
     .sort((a, b) => Date.parse(a.date || 0) - Date.parse(b.date || 0));
+  if (!recent) onlineSalesHistoryLoadedFor.add("distribuidora");
   if (includeKitchen) {
     const onlineKitchenOrders = (kitchenResult.data || []).map(mapKitchenOrderFromDb);
     const onlineKitchenIds = new Set(onlineKitchenOrders.map((order) => order.id));
@@ -4075,26 +4090,95 @@ async function loadOnlineSalesData({ recent = false, includeKitchen = true } = {
   return true;
 }
 
-async function refreshSalesFromCloud({ silent = false } = {}) {
+async function refreshSalesFromCloud({ silent = false, recent = false, refreshAudit = false } = {}) {
   if (!isOnlineSession()) {
     if (!silent) notify("Conecte-se ao Supabase para atualizar as vendas.");
     return false;
   }
-  if (onlineSalesRefreshInProgress) return false;
+  const requestedOptions = { silent, recent, refreshAudit };
+  if (onlineSalesRefreshPromise) {
+    const queued = onlineSalesRefreshQueuedOptions;
+    onlineSalesRefreshQueuedOptions = {
+      silent: queued ? queued.silent && silent : silent,
+      recent: queued ? queued.recent && recent : recent,
+      refreshAudit: Boolean(queued?.refreshAudit || refreshAudit),
+    };
+    return onlineSalesRefreshPromise;
+  }
+
+  const runRefresh = async (options) => {
+    let result = false;
+    let currentOptions = options;
+    do {
+      onlineSalesRefreshQueuedOptions = null;
+      const [salesLoaded, cashLoaded] = await Promise.all([
+        loadOnlineSalesData({ recent: currentOptions.recent, includeKitchen: false }),
+        loadOnlineCashData({ recent: true }),
+      ]);
+      if (currentOptions.refreshAudit && typeof loadOnlineAuditLog === "function") {
+        await loadOnlineAuditLog();
+      }
+      if (salesLoaded) {
+        rebuildDailySalesTotalsFromSales("sincronizacao Supabase");
+        saveState();
+      }
+      result = Boolean(salesLoaded && cashLoaded);
+      const activeDataView = ["dashboard", "sales", "cash", "reports"].includes(currentView);
+      const activeControl = document.activeElement?.matches?.("input, textarea, select, [contenteditable='true']");
+      if (session && activeDataView) {
+        if (!realtimeInteractionLocked() && !activeControl) renderApp();
+        else operationalRefreshRenderPending = true;
+      }
+      if (!currentOptions.silent && result) notify(`${state.sales.length} venda(s) atualizada(s) pelo Supabase.`);
+      currentOptions = onlineSalesRefreshQueuedOptions;
+    } while (currentOptions && isOnlineSession());
+    return result;
+  };
 
   onlineSalesRefreshInProgress = true;
-  try {
-    const loaded = await loadOnlineSalesData();
-    if (!loaded) return false;
-    await loadOnlineCashData();
-    rebuildDailySalesTotalsFromSales("sincronizacao Supabase");
-    saveState();
-    if (!silent) notify(`${state.sales.length} venda(s) atualizada(s) pelo Supabase.`);
-    renderApp();
-    return true;
-  } finally {
-    onlineSalesRefreshInProgress = false;
+  onlineSalesRefreshPromise = runRefresh(requestedOptions)
+    .catch((error) => {
+      console.warn("Falha ao atualizar vendas e caixa", error);
+      if (!requestedOptions.silent) notify(`Falha ao atualizar os dados: ${error.message || "erro inesperado"}`);
+      return false;
+    })
+    .finally(() => {
+      onlineSalesRefreshInProgress = false;
+      onlineSalesRefreshPromise = null;
+      const queued = onlineSalesRefreshQueuedOptions;
+      onlineSalesRefreshQueuedOptions = null;
+      if (queued && isOnlineSession()) void refreshSalesFromCloud(queued);
+    });
+  return onlineSalesRefreshPromise;
+}
+
+function refreshOperationalView({ force = false } = {}) {
+  if (!isOnlineSession() || !["dashboard", "sales", "cash", "reports"].includes(currentView)) return;
+  if (!force && Date.now() - lastOperationalRefreshAt < 5000) return;
+  lastOperationalRefreshAt = Date.now();
+  const view = currentView;
+  const quickRefresh = refreshSalesFromCloud({
+    silent: true,
+    recent: true,
+    refreshAudit: view === "dashboard",
+  });
+  if (["sales", "reports"].includes(view) && !onlineSalesHistoryLoadedFor.has("distribuidora")) {
+    void quickRefresh.then(() => {
+      if (currentView === view && isOnlineSession() && !onlineSalesHistoryLoadedFor.has("distribuidora")) {
+        return refreshSalesFromCloud({ silent: true });
+      }
+      return undefined;
+    });
   }
+}
+
+function renderOperationalRefreshWhenSafe() {
+  if (!operationalRefreshRenderPending || !session) return;
+  if (!["dashboard", "sales", "cash", "reports"].includes(currentView)) return;
+  if (realtimeInteractionLocked()) return;
+  if (document.activeElement?.matches?.("input, textarea, select, [contenteditable='true']")) return;
+  operationalRefreshRenderPending = false;
+  renderApp();
 }
 
 function localDayIsoRange(dateKey) {
@@ -4228,22 +4312,44 @@ function mapCashMovementFromDb(row) {
   };
 }
 
-async function loadOnlineCashData() {
+async function loadOnlineCashData({ recent = false } = {}) {
   if (!isOnlineSession()) return false;
 
-  const [sessionsResult, movementsResult] = await Promise.all([
-    supabaseClient.from("cash_sessions").select("*").order("opened_at", { ascending: true }),
-    supabaseClient.from("cash_movements").select("*").order("created_at", { ascending: true }),
+  const [sessionsResult, movementsResult, openSessionResult] = await Promise.all([
+    recent
+      ? supabaseClient.from("cash_sessions").select("*").order("opened_at", { ascending: false }).limit(500)
+      : loadAllOnlineRows("cash_sessions", "opened_at"),
+    recent
+      ? supabaseClient.from("cash_movements").select("*").order("created_at", { ascending: false }).limit(500)
+      : loadAllOnlineRows("cash_movements", "created_at"),
+    recent
+      ? supabaseClient.from("cash_sessions").select("*").is("closed_at", null).order("opened_at", { ascending: false }).limit(1)
+      : Promise.resolve({ data: [], error: null }),
   ]);
 
-  const error = sessionsResult.error || movementsResult.error;
+  const error = sessionsResult.error || movementsResult.error || openSessionResult.error;
   if (error) {
     notify(`Falha ao carregar caixa online: ${error.message}`);
     return false;
   }
 
-  state.cashSessions = (sessionsResult.data || []).map(mapCashSessionFromDb);
-  state.cashMovements = (movementsResult.data || []).map(mapCashMovementFromDb);
+  const mergeRecentRows = (cached, rows, mapRow) => {
+    const onlineRows = (rows || []).map(mapRow);
+    const onlineIds = new Set(onlineRows.map((row) => row.id));
+    return [...cached.filter((row) => !onlineIds.has(row.id)), ...onlineRows];
+  };
+  if (recent) {
+    const knownClosedSessions = state.cashSessions.filter((row) => row.closedAt);
+    state.cashSessions = mergeRecentRows(knownClosedSessions, [
+      ...(sessionsResult.data || []),
+      ...(openSessionResult.data || []),
+    ], mapCashSessionFromDb).sort((a, b) => Date.parse(a.openedAt || 0) - Date.parse(b.openedAt || 0));
+    state.cashMovements = mergeRecentRows(state.cashMovements, movementsResult.data, mapCashMovementFromDb)
+      .sort((a, b) => Date.parse(a.date || 0) - Date.parse(b.date || 0));
+  } else {
+    state.cashSessions = (sessionsResult.data || []).map(mapCashSessionFromDb);
+    state.cashMovements = (movementsResult.data || []).map(mapCashMovementFromDb);
+  }
   automaticCashLastCloudRefreshAt = Date.now();
   saveState();
   return true;
@@ -4514,6 +4620,9 @@ function renderApp() {
   applyAppearance();
   if (!hasPermission(currentView)) {
     currentView = visibleNav()[0]?.id || "dashboard";
+  }
+  if (["dashboard", "sales", "cash", "reports"].includes(currentView)) {
+    operationalRefreshRenderPending = false;
   }
 
   const nav = visibleNav();
@@ -18342,11 +18451,15 @@ function registerUserActivity() {
 document.addEventListener("pointerdown", registerUserActivity, { passive: true });
 document.addEventListener("keydown", registerUserActivity);
 document.addEventListener("touchstart", registerUserActivity, { passive: true });
+document.addEventListener("focusout", () => setTimeout(renderOperationalRefreshWhenSafe, 0));
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState !== "visible") return;
   lastUserActivityAt = 0;
   void warmMercadoPagoPaymentChannel({ force: true });
+  refreshOperationalView({ force: true });
 });
+
+window.addEventListener("focus", () => refreshOperationalView());
 
 syncChannel?.addEventListener("message", (event) => {
   if (event.data?.type !== "state-updated") return;
