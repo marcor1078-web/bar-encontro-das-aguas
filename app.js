@@ -578,6 +578,8 @@ let tableCheckout = null;
 let selectedTableId = null;
 let lastSaleForTicketsId = null;
 let currentModal = null;
+let tableHistoryState = { tableId: "", loading: false, events: [], error: "" };
+let tableHistoryRequestId = 0;
 let searchTerm = "";
 let categoryFilter = "Todos";
 let stockSortMode = "default";
@@ -4826,6 +4828,13 @@ function bindViewEvents() {
     });
   });
 
+  document.querySelectorAll("[data-open-table-history]").forEach((button) => {
+    button.addEventListener("click", () => openTableHistory(button.dataset.openTableHistory));
+  });
+  document.querySelectorAll("[data-reload-table-history]").forEach((button) => {
+    button.addEventListener("click", () => loadTableHistory(button.dataset.reloadTableHistory));
+  });
+
   document.querySelectorAll("[data-add-product]").forEach((button) => {
     button.addEventListener("click", () => addToCart(button.dataset.addProduct));
   });
@@ -5570,6 +5579,7 @@ function renderTables() {
                 <div class="total-row"><span>Subtotal</span><strong>${money(tableTotal)}</strong></div>
                 <div class="total-row"><span>Servico ${state.settings.serviceFee || 0}%</span><strong>${money(tableServiceFee(tableTotal))}</strong></div>
                 <div class="total-row"><span>Total</span><strong>${money(tableTotal + tableServiceFee(tableTotal))}</strong></div>
+                <button class="btn compact secondary" type="button" data-open-table-history="${selectedTable.id}">Historico de retiradas</button>
                 ${
                   selectedTable.splitBill
                     ? '<div class="notice compact">A mesa sera liberada automaticamente depois que todas as partes forem pagas.</div>'
@@ -7341,6 +7351,50 @@ async function mutateOnlineTableItem(tableId, action, { item = null, itemKey = "
   return { ok: false, missing: false, error: result.error };
 }
 
+async function recordTableItemRemovals(table, previousItems, nextItems, reason = "Retirada manual") {
+  const itemsByKey = new Map((nextItems || []).map((item) => [cartItemKey(item), item]));
+  let historyError = "";
+  for (const item of previousItems || []) {
+    const previousQty = Number(item.qty || 0);
+    const nextQty = Number(itemsByKey.get(cartItemKey(item))?.qty || 0);
+    const removedQty = previousQty - nextQty;
+    if (removedQty <= 0) continue;
+
+    const transferred = reason.startsWith("Transferido para ");
+    const action = transferred
+      ? nextQty === 0 ? "Item transferido da mesa" : "Quantidade transferida da mesa"
+      : nextQty === 0 ? "Item removido da mesa" : "Quantidade reduzida na mesa";
+    const details = `TABLE_ID=${table.id}; ${table.name}: ${item.name}; retirado ${qty(removedQty)}; antes ${qty(previousQty)}; depois ${qty(nextQty)}; motivo: ${reason}.`;
+    const entry = {
+      id: id("audit"),
+      date: new Date().toISOString(),
+      userId: session?.id || "system",
+      action,
+      details,
+    };
+    state.auditLog = [entry, ...(state.auditLog || [])].slice(0, 250);
+    saveState();
+
+    if (isOnlineSession() && isUuid(session?.id)) {
+      try {
+        const { error } = await supabaseClient.from("audit_log").insert({
+          user_id: session.id,
+          action,
+          details,
+        });
+        if (error) {
+          console.warn("Falha ao salvar historico de retirada da mesa", error.message);
+          historyError = error.message;
+        }
+      } catch (error) {
+        console.warn("Falha ao salvar historico de retirada da mesa", error);
+        historyError = error.message || "erro de conexao";
+      }
+    }
+  }
+  return historyError;
+}
+
 async function addConfiguredItemToTable(tableId, item) {
   const table = state.tables.find((item) => item.id === tableId);
   const product = state.products.find((productEntry) => productEntry.id === item?.productId);
@@ -7429,6 +7483,8 @@ async function saveTableItems(tableId, nextItems, actionLabel, mutation = null) 
     notify("Finalize a divisao antes de editar esta comanda.");
     return;
   }
+  const previousItems = structuredClone(table.items || []);
+  const logGenericEdit = mutation?.action !== "remove";
   const status = table.status === "Livre" ? "Aberta" : table.status;
   const openedAt = table.openedAt || new Date().toISOString();
   selectedTableId = tableId;
@@ -7442,8 +7498,9 @@ async function saveTableItems(tableId, nextItems, actionLabel, mutation = null) 
       }
       if (mutationResult.ok) {
         await loadOnlineTableData();
-        logAudit("Pedido da mesa editado online", `${table.name}: ${actionLabel}.`);
-        notify("Pedido da mesa atualizado.");
+        if (logGenericEdit) logAudit("Pedido da mesa editado online", `${table.name}: ${actionLabel}.`);
+        const historyError = await recordTableItemRemovals(table, previousItems, nextItems);
+        notify(historyError ? `Pedido atualizado, mas o historico online falhou: ${historyError}` : "Pedido da mesa atualizado.", 7000);
         renderApp();
         return;
       }
@@ -7465,8 +7522,9 @@ async function saveTableItems(tableId, nextItems, actionLabel, mutation = null) 
     }
 
     await loadOnlineTableData();
-    logAudit("Pedido da mesa editado online", `${table.name}: ${actionLabel}.`);
-    notify("Pedido da mesa atualizado.");
+    if (logGenericEdit) logAudit("Pedido da mesa editado online", `${table.name}: ${actionLabel}.`);
+    const historyError = await recordTableItemRemovals(table, previousItems, nextItems);
+    notify(historyError ? `Pedido atualizado, mas o historico online falhou: ${historyError}` : "Pedido da mesa atualizado.", 7000);
     renderApp();
     return;
   }
@@ -7482,7 +7540,8 @@ async function saveTableItems(tableId, nextItems, actionLabel, mutation = null) 
         }
       : entry,
   );
-  logAudit("Pedido da mesa editado", `${table.name}: ${actionLabel}.`);
+  if (logGenericEdit) logAudit("Pedido da mesa editado", `${table.name}: ${actionLabel}.`);
+  await recordTableItemRemovals(table, previousItems, nextItems);
   saveState();
   notify("Pedido da mesa atualizado.");
   renderApp();
@@ -7588,6 +7647,7 @@ async function clearTable(tableId) {
     notify("Esta mesa possui pagamentos da divisao. Conclua as partes restantes para libera-la.");
     return;
   }
+  const itemsBeforeClear = structuredClone(tableToClear?.items || []);
   selectedTableId = tableId;
   if (isOnlineSession()) {
     const { error } = await supabaseClient
@@ -7603,7 +7663,9 @@ async function clearTable(tableId) {
     currentModal = null;
     await loadOnlineTableData();
     logAudit("Mesa liberada online", tableId);
+    const historyError = await recordTableItemRemovals(tableToClear, itemsBeforeClear, [], "Mesa liberada");
     renderApp();
+    if (historyError) notify(`Mesa liberada, mas o historico online falhou: ${historyError}`, 7000);
     return;
   }
 
@@ -7612,6 +7674,7 @@ async function clearTable(tableId) {
   );
   currentModal = null;
   logAudit("Mesa liberada", tableId);
+  await recordTableItemRemovals(tableToClear, itemsBeforeClear, [], "Mesa liberada");
   saveState();
   renderApp();
 }
@@ -7621,6 +7684,8 @@ async function transferTable(tableId) {
   const source = state.tables.find((table) => table.id === tableId);
   const target = state.tables.find((table) => table.id === targetId);
   if (!source || !targetId || !source.items.length) return;
+  const sourceItemsBeforeTransfer = structuredClone(source.items || []);
+  const targetName = target?.name || targetId;
   if (source.splitBill || target?.splitBill) {
     notify("Nao e possivel transferir ou juntar mesas com uma divisao em andamento.");
     return;
@@ -7655,7 +7720,9 @@ async function transferTable(tableId) {
     selectedTableId = targetId;
     await loadOnlineTableData();
     logAudit("Mesa transferida online", `${source.name} para ${target?.name || targetId}.`);
+    const historyError = await recordTableItemRemovals(source, sourceItemsBeforeTransfer, [], `Transferido para ${targetName}`);
     renderApp();
+    if (historyError) notify(`Mesa transferida, mas o historico online falhou: ${historyError}`, 7000);
     return;
   }
 
@@ -7678,6 +7745,7 @@ async function transferTable(tableId) {
   currentModal = { type: "table", id: targetId };
   selectedTableId = targetId;
   logAudit("Mesa transferida", `${source.name} para ${state.tables.find((table) => table.id === targetId)?.name}.`);
+  await recordTableItemRemovals(source, sourceItemsBeforeTransfer, [], `Transferido para ${targetName}`);
   saveState();
   renderApp();
 }
@@ -10558,6 +10626,7 @@ function renderModal() {
     cancelSale: renderCancelSaleModal,
     lot: renderLotModal,
     table: renderTableModal,
+    tableHistory: renderTableHistoryModal,
     tableSplit: renderTableSplitModal,
     counterSplit: renderTableSplitModal,
     addTables: renderAddTablesModal,
@@ -12343,6 +12412,133 @@ function renderTableModal() {
       </div>
     </div>
   `;
+}
+
+function renderTableHistoryModal() {
+  const table = state.tables.find((item) => item.id === currentModal?.id);
+  if (!table) return '<div class="modal-body"><p>Mesa nao encontrada.</p></div>';
+  const history = tableHistoryState.tableId === table.id ? tableHistoryState.events : [];
+  return `
+    <div>
+      <div class="modal-head">
+        <h2>Retiradas - ${escapeHtml(table.name)}</h2>
+        <button class="icon-btn" type="button" data-close-modal title="Fechar">${icon("close")}</button>
+      </div>
+      <div class="modal-body">
+        ${tableHistoryState.loading ? '<div class="notice compact">Carregando historico...</div>' : ""}
+        ${!isOnlineSession() ? '<div class="notice compact">Sem conexao: exibindo somente registros locais deste aparelho.</div>' : ""}
+        ${tableHistoryState.error ? `<div class="notice compact">${escapeHtml(tableHistoryState.error)}</div>` : ""}
+        ${
+          history.length
+            ? `<div class="table-wrap">
+                <table>
+                  <thead><tr><th>Data e hora</th><th>Operador</th><th>Acao</th><th>Produto e quantidade</th></tr></thead>
+                  <tbody>
+                    ${history
+                      .map((entry) => `<tr><td>${dateTime(entry.date)}</td><td>${escapeHtml(userName(entry.userId))}</td><td>${escapeHtml(entry.action)}</td><td>${escapeHtml(entry.details)}</td></tr>`)
+                      .join("")}
+                  </tbody>
+                </table>
+              </div>`
+            : tableHistoryState.loading
+              ? ""
+              : '<div class="empty">Nenhuma retirada registrada para esta mesa. As novas retiradas aparecerao aqui.</div>'
+        }
+      </div>
+      <div class="modal-actions">
+        <button class="btn secondary" type="button" data-reload-table-history="${table.id}" ${tableHistoryState.loading ? "disabled" : ""}>Atualizar historico</button>
+        <button class="btn primary" type="button" data-close-modal>Fechar</button>
+      </div>
+    </div>
+  `;
+}
+
+function tableHistoryEntryMatches(entry, table) {
+  const details = String(entry.details || "");
+  const normalizedDetails = details.toLocaleLowerCase();
+  const tableIdMarker = `TABLE_ID=${table.id};`;
+  const legacyPrefix = `${table.name}:`.toLocaleLowerCase();
+  return details.includes(tableIdMarker) || (normalizedDetails.startsWith(legacyPrefix) && /removido/.test(normalizedDetails));
+}
+
+async function loadAuditRowsByDetails(pattern) {
+  const rows = [];
+  const pageSize = 500;
+  for (let offset = 0; ; offset += pageSize) {
+    const result = await supabaseClient
+      .from("audit_log")
+      .select("id, user_id, action, details, created_at")
+      .ilike("details", pattern)
+      .order("created_at", { ascending: false })
+      .range(offset, offset + pageSize - 1);
+    if (result.error) return { data: rows, error: result.error };
+    rows.push(...(result.data || []));
+    if ((result.data || []).length < pageSize) return { data: rows, error: null };
+  }
+}
+
+async function openTableHistory(tableId) {
+  const table = state.tables.find((item) => item.id === tableId);
+  if (!table) return;
+  selectedTableId = tableId;
+  tableHistoryState = { tableId, loading: true, events: [], error: "" };
+  currentModal = { type: "tableHistory", id: tableId };
+  renderApp();
+  await loadTableHistory(tableId);
+}
+
+async function loadTableHistory(tableId) {
+  const table = state.tables.find((item) => item.id === tableId);
+  if (!table) return;
+  const requestId = ++tableHistoryRequestId;
+  tableHistoryState = { ...tableHistoryState, tableId, loading: true, error: "" };
+  if (currentModal?.type === "tableHistory" && currentModal.id === tableId) renderApp();
+
+  let remoteRows = [];
+  let errorMessage = "";
+  if (isOnlineSession()) {
+    try {
+      const [currentRows, legacyRows] = await Promise.all([
+        loadAuditRowsByDetails(`%TABLE_ID=${table.id};%`),
+        loadAuditRowsByDetails(`${table.name}: %removido%`),
+      ]);
+      remoteRows = [...currentRows.data, ...legacyRows.data].map((row) => ({
+        id: row.id,
+        date: row.created_at,
+        userId: row.user_id || "system",
+        action: row.action || "Retirada de item",
+        details: row.details || "",
+      }));
+      const queryError = currentRows.error || legacyRows.error;
+      if (queryError) errorMessage = `Nao foi possivel recuperar todo o historico online: ${queryError.message}`;
+    } catch (error) {
+      errorMessage = `Falha ao consultar o historico online: ${error.message || "erro de conexao"}`;
+    }
+  }
+  if (requestId !== tableHistoryRequestId) return;
+
+  const localRows = (state.auditLog || [])
+    .filter((entry) => tableHistoryEntryMatches(entry, table))
+    .map((entry) => ({ ...entry }));
+  const events = [];
+  [...remoteRows, ...localRows]
+    .sort((a, b) => Date.parse(b.date || 0) - Date.parse(a.date || 0))
+    .forEach((entry) => {
+      const isLocal = String(entry.id || "").startsWith("audit-");
+      const timestamp = Date.parse(entry.date || 0);
+      const isLocalCopyOfRemote = events.some((prior) => {
+        const priorIsLocal = String(prior.id || "").startsWith("audit-");
+        return isLocal !== priorIsLocal &&
+          prior.action === entry.action &&
+          prior.details === entry.details &&
+          prior.userId === entry.userId &&
+          Math.abs(Date.parse(prior.date || 0) - timestamp) < 10000;
+      });
+      if (!isLocalCopyOfRemote) events.push(entry);
+    });
+
+  tableHistoryState = { tableId, loading: false, events, error: errorMessage };
+  if (currentModal?.type === "tableHistory" && currentModal.id === tableId) renderApp();
 }
 
 function renderTableSplitModal() {
