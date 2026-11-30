@@ -9451,7 +9451,7 @@ function stockExpiryRows() {
   }));
 
   return [...productRows, ...lotRows]
-    .filter((row) => row.status.days !== null && row.status.days <= 30)
+    .filter((row) => Number(row.qty) > 0 && row.status.days !== null && row.status.days <= 30)
     .sort((a, b) => a.status.days - b.status.days || a.name.localeCompare(b.name, "pt-BR"));
 }
 
