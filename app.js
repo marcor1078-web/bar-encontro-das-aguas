@@ -9434,6 +9434,7 @@ function stockExpiryRows() {
       const status = productExpiryStatus(product);
       return {
         type: "Produto",
+        itemId: product.id,
         name: product.name,
         batch: "-",
         qty: productAvailableStock(product),
@@ -9462,7 +9463,7 @@ function renderStockExpiryTable() {
       rows.length
         ? `<div class="table-wrap stock-table modal-table-wrap">
             <table>
-              <thead><tr><th>Prazo</th><th>Tipo</th><th>Item</th><th>Lote</th><th>Saldo</th><th>Validade</th><th>Status</th></tr></thead>
+              <thead><tr><th>Prazo</th><th>Tipo</th><th>Item</th><th>Lote</th><th>Saldo</th><th>Validade</th><th>Status</th><th>Ação</th></tr></thead>
               <tbody>
                 ${rows
                   .map(
@@ -9475,6 +9476,7 @@ function renderStockExpiryTable() {
                         <td>${qty(row.qty)}</td>
                         <td>${formatDateBr(row.expiresAt)}</td>
                         <td><span class="status ${row.status.className}">${row.status.label}</span></td>
+                        <td>${row.type === "Produto" ? `<button class="btn compact secondary" type="button" data-open-modal="stock" data-id="${escapeHtml(row.itemId)}">Ajustar</button>` : '<span class="muted">-</span>'}</td>
                       </tr>
                     `,
                   )
