@@ -1017,7 +1017,7 @@ async function beginMfaEnrollment() {
   }
   advancedMfaEnrollment = data;
   currentModal = { type: "mfaSetup" };
-  renderApp();
+  renderModalLayer();
 }
 
 async function disableMfa() {

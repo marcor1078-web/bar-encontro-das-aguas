@@ -1099,13 +1099,38 @@ function setView(view) {
   searchTerm = "";
   categoryFilter = "Todos";
   if (view !== "stock") stockSortMode = "default";
-  renderApp();
+  renderCurrentView();
   if (["dashboard", "sales", "cash", "reports"].includes(view) && isOnlineSession()) {
     void refreshOperationalView({ force: true });
   }
   if (["pos", "sales", "cash"].includes(view) && !mercadoPagoPointStatus.checked) {
-    loadMercadoPagoPointStatus(true).then(() => renderApp());
+    loadMercadoPagoPointStatus(true).then(() => {
+      if (currentView === view) renderCurrentView();
+    });
   }
+}
+
+function renderCurrentView() {
+  const content = document.querySelector("#content");
+  if (!content || currentModal) {
+    renderApp();
+    return;
+  }
+  applyAppearance();
+  if (!hasPermission(currentView)) currentView = visibleNav()[0]?.id || "dashboard";
+  const title = navItems.find((item) => item.id === currentView)?.label || "Painel";
+  const heading = document.querySelector(".topbar-heading h1");
+  const subtitle = document.querySelector(".topbar-heading p");
+  if (heading) heading.textContent = title;
+  if (subtitle) subtitle.textContent = topbarSubtitle(currentView);
+  document.querySelectorAll("[data-view]").forEach((button) => button.classList.toggle("active", button.dataset.view === currentView));
+  content.innerHTML = renderView();
+  bindViewEvents();
+}
+
+function renderActiveSurface() {
+  if (currentModal) renderModalLayer();
+  else renderCurrentView();
 }
 
 function notify(message, duration = 3200) {
@@ -4211,7 +4236,7 @@ async function refreshPaymentRecovery(dateKey = paymentRecoveryState.date || loc
     accountErrors: [],
     error: "",
   };
-  if (currentModal?.type === "paymentRecovery") renderApp();
+  if (currentModal?.type === "paymentRecovery") renderModalLayer();
 
   try {
     const accessToken = await onlineAccessToken();
@@ -4239,7 +4264,7 @@ async function refreshPaymentRecovery(dateKey = paymentRecoveryState.date || loc
       error: error.message || "Falha ao conferir pagamentos.",
     };
   }
-  if (currentModal?.type === "paymentRecovery") renderApp();
+  if (currentModal?.type === "paymentRecovery") renderModalLayer();
 }
 
 async function openPaymentRecovery() {
@@ -4252,7 +4277,7 @@ async function openPaymentRecovery() {
     return;
   }
   currentModal = { type: "paymentRecovery" };
-  renderApp();
+  renderModalLayer();
   await refreshPaymentRecovery(localDateKey());
 }
 
@@ -4712,11 +4737,104 @@ function renderApp() {
         <section class="content" id="content">${renderView()}</section>
       </main>
     </div>
-    ${currentModal ? renderModal() : ""}
+    <div id="modal-root">${currentModal ? renderModal() : ""}</div>
   `;
 
   bindAppEvents();
   bindViewEvents();
+}
+
+function renderModalLayer() {
+  const root = document.querySelector("#modal-root");
+  if (!root) {
+    renderApp();
+    return;
+  }
+  root.innerHTML = currentModal ? renderModal() : "";
+  if (!currentModal) return;
+  bindModalForms();
+  bindModalLayerEvents(root);
+}
+
+function openModalFromButton(button) {
+  const modalType = button.dataset.openModal;
+  currentModal = {
+    type: modalType,
+    id: button.dataset.id || null,
+    invoiceId: button.dataset.invoiceId || null,
+    recurring: button.dataset.recurring === "true",
+    movementType: button.dataset.movementType || null,
+  };
+  if (modalType === "table" && button.dataset.id) selectedTableId = button.dataset.id;
+  renderModalLayer();
+  if (["externalPayment", "manualCharge"].includes(modalType) && !mercadoPagoPointStatus.checked) {
+    loadMercadoPagoPointStatus(true).then(() => {
+      if (currentModal?.type === modalType) renderModalLayer();
+    });
+  }
+}
+
+function bindModalLayerEvents(root) {
+  root.querySelectorAll("[data-close-modal]").forEach((button) => button.addEventListener("click", closeModal));
+  root.querySelectorAll("[data-open-modal]").forEach((button) => button.addEventListener("click", () => openModalFromButton(button)));
+  const search = root.querySelector("[data-search]");
+  search?.addEventListener("input", (event) => {
+    searchTerm = event.currentTarget.value;
+    const cursor = event.currentTarget.selectionStart ?? searchTerm.length;
+    clearTimeout(searchRenderTimer);
+    searchRenderTimer = setTimeout(() => {
+      if (currentModal?.type !== "table") return;
+      renderModalLayer();
+      const nextSearch = document.querySelector("#modal-root [data-search]");
+      nextSearch?.focus();
+      nextSearch?.setSelectionRange(cursor, cursor);
+    }, 120);
+  });
+  root.querySelector("#payment-recovery-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    void refreshPaymentRecovery(String(form.get("recoveryDate") || localDateKey()));
+  });
+  root.querySelectorAll("[data-recover-payment]").forEach((button) => {
+    button.addEventListener("click", () => void recoverMissingPayment(button.dataset.recoverPayment, button.dataset.accountKey || "primary"));
+  });
+  root.querySelectorAll("[data-reload-table-history]").forEach((button) => {
+    button.addEventListener("click", () => loadTableHistory(button.dataset.reloadTableHistory));
+  });
+  root.querySelectorAll("[data-print-sale]").forEach((button) => button.addEventListener("click", () => printSale(button.dataset.printSale)));
+  root.querySelectorAll("[data-share-sale-whatsapp]").forEach((button) => button.addEventListener("click", () => shareSaleWhatsApp(button.dataset.shareSaleWhatsapp)));
+  root.querySelectorAll("[data-email-sale]").forEach((button) => button.addEventListener("click", () => sendSaleReceiptEmail(button.dataset.emailSale)));
+  root.querySelector("[data-point-ticket-printer]")?.addEventListener("change", (event) => {
+    if (pointTicketPrintInProgress) return;
+    localStorage.setItem(MP_PRINT_TERMINAL_KEY, event.currentTarget.value);
+    renderModalLayer();
+  });
+  root.querySelectorAll("[data-send-point-tickets]").forEach((button) => button.addEventListener("click", () => void sendSaleTicketsToPoint(button.dataset.sendPointTickets)));
+  root.querySelectorAll("[data-reprint-point-tickets]").forEach((button) => button.addEventListener("click", () => void reprintSaleTicketsToPoint(button.dataset.reprintPointTickets)));
+  root.querySelectorAll("[data-send-point-receipt]").forEach((button) => button.addEventListener("click", () => void sendSaleReceiptToPoint(button.dataset.sendPointReceipt)));
+  root.querySelectorAll("[data-send-point-receipt-no-logo]").forEach((button) => button.addEventListener("click", () => void sendSaleReceiptToPoint(button.dataset.sendPointReceiptNoLogo, "no-logo")));
+  root.querySelectorAll("[data-print-last-tickets]").forEach((button) => button.addEventListener("click", () => printSaleTicketsIndividual(button.dataset.printLastTickets)));
+  root.querySelectorAll("[data-add-table-product]").forEach((button) => button.addEventListener("click", () => addProductToTable(button.dataset.tableId, button.dataset.addTableProduct)));
+  root.querySelectorAll("[data-table-item-minus]").forEach((button) => button.addEventListener("click", () => changeTableItemQty(button.dataset.tableId, button.dataset.tableItemMinus, -1)));
+  root.querySelectorAll("[data-table-item-plus]").forEach((button) => button.addEventListener("click", () => changeTableItemQty(button.dataset.tableId, button.dataset.tableItemPlus, 1)));
+  root.querySelectorAll("[data-remove-table-item]").forEach((button) => button.addEventListener("click", () => removeTableItem(button.dataset.tableId, button.dataset.removeTableItem)));
+  root.querySelectorAll("[data-table-customer]").forEach((input) => {
+    input.addEventListener("change", () => saveTableCustomerName(input.dataset.tableCustomer, input.value));
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        input.blur();
+      }
+    });
+  });
+  root.querySelectorAll("[data-clear-table]").forEach((button) => button.addEventListener("click", () => clearTable(button.dataset.clearTable)));
+  root.querySelectorAll("[data-transfer-table]").forEach((button) => button.addEventListener("click", () => transferTable(button.dataset.transferTable)));
+  root.querySelectorAll("[data-merge-table]").forEach((button) => button.addEventListener("click", () => mergeTable(button.dataset.mergeTable)));
+  root.querySelectorAll("[data-close-table]").forEach((button) => button.addEventListener("click", () => closeTable(button.dataset.closeTable)));
+  root.querySelectorAll("[data-pay-table-share]").forEach((button) => button.addEventListener("click", () => startTableSplitPayment(button.dataset.tableId, button.dataset.payTableShare)));
+  root.querySelectorAll("[data-cancel-table-split]").forEach((button) => button.addEventListener("click", () => cancelTableSplit(button.dataset.cancelTableSplit)));
+  root.querySelectorAll("[data-pay-counter-share]").forEach((button) => button.addEventListener("click", () => startCounterSplitPayment(button.dataset.payCounterShare)));
+  root.querySelector("[data-cancel-counter-split]")?.addEventListener("click", cancelCounterSplit);
 }
 
 function topbarSubtitle(view) {
@@ -4786,6 +4904,14 @@ function bindAppEvents() {
   document.querySelectorAll("[data-sync-pending]").forEach((button) => {
     button.addEventListener("click", () => syncPendingOfflineSales({ manual: true }));
   });
+  document.querySelectorAll("[data-refresh-realtime]").forEach((button) => button.addEventListener("click", () => {
+    if (!isOnlineSession()) {
+      notify("A atualizacao entre computadores precisa de uma sessao online.");
+      return;
+    }
+    queueFullRealtimeRefresh();
+    notify(realtimeInteractionLocked() ? "Atualizacao programada para depois da operacao atual." : "Atualizando dados dos outros computadores...");
+  }));
 
   document.querySelectorAll("[data-close-modal]").forEach((button) => {
     button.addEventListener("click", closeModal);
@@ -4801,8 +4927,8 @@ function bindViewEvents() {
       const cursor = event.target.selectionStart || searchTerm.length;
       clearTimeout(searchRenderTimer);
       searchRenderTimer = setTimeout(() => {
-        renderApp();
-        const nextSearch = document.querySelector("[data-search]");
+        renderActiveSurface();
+        const nextSearch = document.querySelector(currentModal ? "#modal-root [data-search]" : "#content [data-search]");
         if (nextSearch) {
           nextSearch.focus();
           nextSearch.setSelectionRange(cursor, cursor);
@@ -4812,20 +4938,7 @@ function bindViewEvents() {
   }
 
   document.querySelectorAll("[data-open-modal]").forEach((button) => {
-    button.addEventListener("click", () => {
-      currentModal = {
-        type: button.dataset.openModal,
-        id: button.dataset.id || null,
-        invoiceId: button.dataset.invoiceId || null,
-        recurring: button.dataset.recurring === "true",
-        movementType: button.dataset.movementType || null,
-      };
-      if (button.dataset.openModal === "table" && button.dataset.id) selectedTableId = button.dataset.id;
-      renderApp();
-      if (["externalPayment", "manualCharge"].includes(button.dataset.openModal) && !mercadoPagoPointStatus.checked) {
-        loadMercadoPagoPointStatus(true).then(() => renderApp());
-      }
-    });
+    button.addEventListener("click", () => openModalFromButton(button));
   });
 
   document.querySelectorAll("[data-open-table-history]").forEach((button) => {
@@ -4860,7 +4973,7 @@ function bindViewEvents() {
     clearTimeout(searchRenderTimer);
     searchRenderTimer = setTimeout(() => {
       if (currentView !== "simulation") return;
-      renderApp();
+      renderCurrentView();
       const next = document.querySelector("[data-simulation-search]");
       next?.focus();
       next?.setSelectionRange(cursor, cursor);
@@ -4878,14 +4991,14 @@ function bindViewEvents() {
   document.querySelectorAll("[data-category]").forEach((button) => {
     button.addEventListener("click", () => {
       categoryFilter = button.dataset.category;
-      renderApp();
+      renderCurrentView();
     });
   });
 
   document.querySelectorAll("[data-stock-sort]").forEach((button) => {
     button.addEventListener("click", () => {
       stockSortMode = button.dataset.stockSort;
-      renderApp();
+      renderCurrentView();
     });
   });
   document.querySelector("[data-recover-stock-history]")?.addEventListener("click", recoverRecentStockHistory);
@@ -4906,7 +5019,7 @@ function bindViewEvents() {
     await releaseTableSplitPaymentClaim(tableCheckout);
     cart = [];
     tableCheckout = null;
-    renderApp();
+    renderCurrentView();
   });
 
   document.querySelectorAll("[data-finalize-sale]").forEach((button) => {
@@ -4921,18 +5034,10 @@ function bindViewEvents() {
     if (!opened) notify("O navegador bloqueou a nova aba. Libere pop-ups para abrir outro atendimento.");
   });
   document.querySelector("[data-test-supabase]")?.addEventListener("click", testSupabaseConnection);
-  document.querySelectorAll("[data-refresh-realtime]").forEach((button) => button.addEventListener("click", () => {
-    if (!isOnlineSession()) {
-      notify("A atualizacao entre computadores precisa de uma sessao online.");
-      return;
-    }
-    queueFullRealtimeRefresh();
-    notify(realtimeInteractionLocked() ? "Atualizacao programada para depois da operacao atual." : "Atualizando dados dos outros computadores...");
-  }));
   document.querySelector("[data-test-mercadopago]")?.addEventListener("click", async () => {
     await loadMercadoPagoPointStatus(true);
     notify(mercadoPagoPointStatus.message);
-    renderApp();
+    renderCurrentView();
   });
   document.querySelector("[data-set-point-pdv]")?.addEventListener("click", () => setMercadoPagoTerminalMode("PDV"));
   document.querySelectorAll("[data-set-point-terminal-pdv]").forEach((button) => {
@@ -4972,7 +5077,7 @@ function bindViewEvents() {
       const summary = storeDailySalesTotal(localDateKey(), "manual");
       saveState();
       notify(summary ? `Total de hoje armazenado: ${money(summary.totalSold)} vendido.` : "Nao ha vendas de hoje para armazenar.");
-      renderApp();
+        renderCurrentView();
     });
   });
   document.querySelector("[data-print-cash-report]")?.addEventListener("click", () => printReport("cash"));
@@ -5006,7 +5111,7 @@ function bindViewEvents() {
   document.querySelector("[data-point-ticket-printer]")?.addEventListener("change", (event) => {
     if (pointTicketPrintInProgress) return;
     localStorage.setItem(MP_PRINT_TERMINAL_KEY, event.currentTarget.value);
-    renderApp();
+    renderModalLayer();
   });
   document.querySelectorAll("[data-send-point-tickets]").forEach((button) => {
     button.addEventListener("click", () => void sendSaleTicketsToPoint(button.dataset.sendPointTickets));
@@ -5045,7 +5150,7 @@ function bindViewEvents() {
   document.querySelectorAll("[data-top-products-period]").forEach((button) => {
     button.addEventListener("click", () => {
       topProductsPeriodDays = Number(button.dataset.topProductsPeriod || 7);
-      renderApp();
+      renderCurrentView();
     });
   });
   document.querySelectorAll("[data-close-cash-sales-report]").forEach((button) => {
@@ -5138,7 +5243,7 @@ function bindViewEvents() {
   document.querySelectorAll("[data-cancel-sale]").forEach((button) => {
     button.addEventListener("click", () => {
       currentModal = { type: "cancelSale", id: button.dataset.cancelSale };
-      renderApp();
+      renderModalLayer();
     });
   });
 
@@ -5147,7 +5252,7 @@ function bindViewEvents() {
     saveState();
     cart = [];
     notify("Dados de exemplo restaurados.");
-    renderApp();
+      renderCurrentView();
   });
 
   document.querySelector("#settings-form")?.addEventListener("submit", saveSettings);
@@ -5726,7 +5831,7 @@ function requestProductSelection(productId, destination = "cart", tableId = "") 
   if (!product) return;
   if (productHasSaleOptions(product) || productPackageConfig(product)) {
     currentModal = { type: "productSelection", id: productId, destination, tableId };
-    renderApp();
+    renderModalLayer();
     return;
   }
   const item = buildConfiguredSaleItem(product);
@@ -5795,7 +5900,7 @@ async function openSalePaymentModal() {
     await loadMercadoPagoPointStatus(true);
   }
   currentModal = { type: "salePayment" };
-  renderApp();
+  renderModalLayer();
 }
 
 async function confirmSalePayment(event) {
@@ -11114,7 +11219,7 @@ function renderStockExpiryModal() {
 
 function closeModal() {
   currentModal = null;
-  renderApp();
+  renderModalLayer();
   if (realtimePendingAreas.size) scheduleRealtimeRefresh(80);
 }
 
@@ -12485,7 +12590,7 @@ async function openTableHistory(tableId) {
   selectedTableId = tableId;
   tableHistoryState = { tableId, loading: true, events: [], error: "" };
   currentModal = { type: "tableHistory", id: tableId };
-  renderApp();
+  renderModalLayer();
   await loadTableHistory(tableId);
 }
 
@@ -12494,7 +12599,7 @@ async function loadTableHistory(tableId) {
   if (!table) return;
   const requestId = ++tableHistoryRequestId;
   tableHistoryState = { ...tableHistoryState, tableId, loading: true, error: "" };
-  if (currentModal?.type === "tableHistory" && currentModal.id === tableId) renderApp();
+  if (currentModal?.type === "tableHistory" && currentModal.id === tableId) renderModalLayer();
 
   let remoteRows = [];
   let errorMessage = "";
@@ -12540,7 +12645,7 @@ async function loadTableHistory(tableId) {
     });
 
   tableHistoryState = { tableId, loading: false, events, error: errorMessage };
-  if (currentModal?.type === "tableHistory" && currentModal.id === tableId) renderApp();
+  if (currentModal?.type === "tableHistory" && currentModal.id === tableId) renderModalLayer();
 }
 
 function renderTableSplitModal() {
@@ -17304,9 +17409,9 @@ function openSaleTicketModal(saleId) {
   pointTicketPrintSaleId = saleId;
   pointTicketPrintMessage = "";
   currentModal = { type: "printTickets", id: saleId };
-  renderApp();
+  renderModalLayer();
   void loadMercadoPagoPointStatus(true).then(() => {
-    if (currentModal?.type === "printTickets" && currentModal.id === saleId && !pointTicketPrintInProgress) renderApp();
+    if (currentModal?.type === "printTickets" && currentModal.id === saleId && !pointTicketPrintInProgress) renderModalLayer();
   });
 }
 
