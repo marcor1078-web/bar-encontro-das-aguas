@@ -602,6 +602,8 @@ let pointTicketPrintInProgress = false;
 let pointTicketPrintSaleId = "";
 let pointTicketPrintMessage = "";
 let storageWarningShown = false;
+let stateSaveTimer = null;
+let stateSavePending = false;
 let atomicTableMigrationWarningShown = false;
 let paymentRecoveryState = {
   loading: false,
@@ -871,7 +873,12 @@ function persistedStateSnapshot({ emergency = false } = {}) {
   return snapshot;
 }
 
-function saveState() {
+function flushStateSave() {
+  if (stateSaveTimer) clearTimeout(stateSaveTimer);
+  stateSaveTimer = null;
+  if (!stateSavePending) return true;
+  stateSavePending = false;
+
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(persistedStateSnapshot()));
     storageWarningShown = false;
@@ -891,6 +898,14 @@ function saveState() {
   if (!suppressBroadcast) {
     syncChannel?.postMessage({ type: "state-updated", at: Date.now() });
   }
+  return true;
+}
+
+function saveState({ immediate = false } = {}) {
+  stateSavePending = true;
+  if (immediate) return flushStateSave();
+  if (stateSaveTimer) clearTimeout(stateSaveTimer);
+  stateSaveTimer = setTimeout(flushStateSave, 80);
   return true;
 }
 
@@ -6418,7 +6433,7 @@ async function finalizeSale({
 
   cart = [];
   tableCheckout = null;
-  const locallySaved = saveState();
+  const locallySaved = saveState({ immediate: true });
   if (locallySaved) clearSaleProviderPendingOrders(sale.providerReferences);
   attachSalePrintDetails(sale.id, printDetails);
   lastSaleForTicketsId = sale.id;
@@ -18749,12 +18764,16 @@ document.addEventListener("keydown", registerUserActivity);
 document.addEventListener("touchstart", registerUserActivity, { passive: true });
 document.addEventListener("focusout", () => setTimeout(renderOperationalRefreshWhenSafe, 0));
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState !== "visible") return;
+  if (document.visibilityState !== "visible") {
+    flushStateSave();
+    return;
+  }
   lastUserActivityAt = 0;
   void warmMercadoPagoPaymentChannel({ force: true });
   refreshOperationalView({ force: true });
 });
 
+window.addEventListener("pagehide", flushStateSave);
 window.addEventListener("focus", () => refreshOperationalView());
 
 syncChannel?.addEventListener("message", (event) => {
