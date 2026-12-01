@@ -4512,18 +4512,8 @@ async function loadOnlineTableData() {
     return loadOnlineTableData();
   }
 
+  // Online table state is authoritative; local pending sales must not clear it.
   state.tables = result.data.map(mapTableFromDb).sort((a, b) => tableSortValue(a) - tableSortValue(b));
-  const pendingTables = new Map();
-  pendingOfflineSalePayloads().forEach((payload) => {
-    if (payload.tableId) pendingTables.set(payload.tableId, payload);
-  });
-  state.tables = state.tables.map((table) =>
-    pendingTables.has(table.id)
-      ? pendingTables.get(table.id).releaseTable !== false
-        ? { ...table, status: "Livre", openedAt: null, serverId: null, clientId: null, customerName: "", items: [], splitBill: null }
-        : { ...table, status: "Fechamento", serverId: session?.id || table.serverId, splitBill: pendingTables.get(table.id).splitBill || table.splitBill }
-      : table,
-  );
   saveState();
   return true;
 }
