@@ -5371,6 +5371,7 @@ function renderPos() {
         <button class="btn primary" type="button" data-new-service>Novo atendimento</button>
       </div>
     </div>
+    <div class="counter-cash-reminder" role="note">DEIXAR TROCO NO CAIXA</div>
     ${
       lastSaleForTickets
         ? `<section class="card pad post-sale-ticket">
