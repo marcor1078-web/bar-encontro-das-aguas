@@ -655,6 +655,7 @@ let realtimeReconnectTimer = null;
 let realtimeRefreshRunning = false;
 let realtimeSubscriptionStatus = "disconnected";
 let realtimeLastUpdateAt = null;
+let onlineTableLoadRequestId = 0;
 const realtimePendingAreas = new Set();
 let mercadoPagoKeepAliveInProgress = false;
 let mercadoPagoKeepAliveLastAt = 0;
@@ -4490,23 +4491,25 @@ function tableCreationPreview(count) {
 }
 
 async function loadOnlineTableData() {
-  if (!isOnlineSession()) return;
+  if (!isOnlineSession()) return false;
 
+  const requestId = ++onlineTableLoadRequestId;
   const result = await supabaseClient.from("bar_tables").select("*").order("name", { ascending: true });
+  if (requestId !== onlineTableLoadRequestId) return false;
   if (result.error) {
     notify(`Falha ao carregar mesas online: ${result.error.message}`);
-    return;
+    return false;
   }
 
   if (!result.data?.length) {
     const rows = Array.from({ length: 12 }, (_, index) => ({ name: `Mesa ${index + 1}`, customer_name: "" }));
     const seedResult = await supabaseClient.from("bar_tables").insert(rows);
+    if (requestId !== onlineTableLoadRequestId) return false;
     if (seedResult.error) {
       notify(`Falha ao criar mesas online: ${seedResult.error.message}`);
-      return;
+      return false;
     }
-    await loadOnlineTableData();
-    return;
+    return loadOnlineTableData();
   }
 
   state.tables = result.data.map(mapTableFromDb).sort((a, b) => tableSortValue(a) - tableSortValue(b));
@@ -4522,6 +4525,7 @@ async function loadOnlineTableData() {
       : table,
   );
   saveState();
+  return true;
 }
 
 async function loadOnlineProfilesData() {
@@ -7449,11 +7453,30 @@ async function mutateOnlineTableItem(tableId, action, { item = null, itemKey = "
   if (isAtomicTableMutationMissing(result.error)) {
     if (!atomicTableMigrationWarningShown) {
       atomicTableMigrationWarningShown = true;
-      notify("Execute SUPABASE_MESAS_ATOMICAS.sql para impedir conflitos entre computadores.", 12000);
+      notify("Mesa nao alterada: execute SUPABASE_MESAS_ATOMICAS.sql no Supabase para proteger os pedidos entre computadores.", 12000);
     }
     return { ok: false, missing: true, error: result.error };
   }
   return { ok: false, missing: false, error: result.error };
+}
+
+function applyOnlineTableMutation(tableId, data, fallbackItems = null) {
+  const items = Array.isArray(data?.items) ? data.items : fallbackItems;
+  if (!Array.isArray(items)) return false;
+  const openedAt = new Date().toISOString();
+  state.tables = state.tables.map((table) =>
+    table.id === tableId
+      ? {
+          ...table,
+          status: table.status === "Livre" ? "Aberta" : table.status,
+          openedAt: table.openedAt || openedAt,
+          serverId: table.serverId || session?.id,
+          items,
+        }
+      : table,
+  );
+  saveState();
+  return true;
 }
 
 async function recordTableItemRemovals(table, previousItems, nextItems, reason = "Retirada manual") {
@@ -7504,6 +7527,10 @@ async function addConfiguredItemToTable(tableId, item) {
   const table = state.tables.find((item) => item.id === tableId);
   const product = state.products.find((productEntry) => productEntry.id === item?.productId);
   if (!table || !product || !item) return;
+  if (session?.online && !isOnlineSession()) {
+    notify("Sem conexao com a nuvem. O pedido da mesa nao foi alterado para evitar que o item desapareca ou seja duplicado. Reconecte e tente novamente.", 9000);
+    return;
+  }
   if (table.splitBill) {
     notify("Finalize a divisao antes de alterar os produtos desta mesa.");
     return;
@@ -7532,32 +7559,15 @@ async function addConfiguredItemToTable(tableId, item) {
       return;
     }
     if (mutation.ok) {
+      applyOnlineTableMutation(tableId, mutation.data, nextItems);
       await loadOnlineTableData();
       currentModal = { type: "table", id: tableId };
       logAudit("Item em mesa online", `${item.name} em ${table.name}.`);
       renderApp();
       return;
     }
-
-    const { error } = await supabaseClient
-      .from("bar_tables")
-      .update({
-        status: "Aberta",
-        opened_at: table.openedAt || new Date().toISOString(),
-        server_id: table.serverId || session.id,
-        items: nextItems,
-      })
-      .eq("id", tableId);
-
-    if (error) {
-      notify(`Erro ao adicionar item na mesa online: ${error.message}`);
-      return;
-    }
-
-    await loadOnlineTableData();
-    currentModal = { type: "table", id: tableId };
-    logAudit("Item em mesa online", `${item.name} em ${table.name}.`);
-    renderApp();
+    if (mutation.missing) return;
+    notify(`Erro ao adicionar item na mesa online: ${mutation.error.message}`);
     return;
   }
 
@@ -7584,6 +7594,10 @@ async function addConfiguredItemToTable(tableId, item) {
 async function saveTableItems(tableId, nextItems, actionLabel, mutation = null) {
   const table = state.tables.find((entry) => entry.id === tableId);
   if (!table) return;
+  if (session?.online && !isOnlineSession()) {
+    notify("Sem conexao com a nuvem. O pedido da mesa nao foi alterado. Reconecte e tente novamente.", 9000);
+    return;
+  }
   if (table.splitBill) {
     notify("Finalize a divisao antes de editar esta comanda.");
     return;
@@ -7602,36 +7616,19 @@ async function saveTableItems(tableId, nextItems, actionLabel, mutation = null) 
         return;
       }
       if (mutationResult.ok) {
+        const savedItems = Array.isArray(mutationResult.data?.items) ? mutationResult.data.items : nextItems;
+        applyOnlineTableMutation(tableId, mutationResult.data, savedItems);
         await loadOnlineTableData();
         if (logGenericEdit) logAudit("Pedido da mesa editado online", `${table.name}: ${actionLabel}.`);
-        const historyError = await recordTableItemRemovals(table, previousItems, nextItems);
+        const historyError = await recordTableItemRemovals(table, previousItems, savedItems);
         notify(historyError ? `Pedido atualizado, mas o historico online falhou: ${historyError}` : "Pedido da mesa atualizado.", 7000);
         renderApp();
         return;
       }
-    }
-
-    const { error } = await supabaseClient
-      .from("bar_tables")
-      .update({
-        status,
-        opened_at: openedAt,
-        server_id: table.serverId || session.id,
-        items: nextItems,
-      })
-      .eq("id", tableId);
-
-    if (error) {
-      notify(`Erro ao editar pedido da mesa: ${error.message}`);
+      if (mutationResult.missing) return;
+      notify(`Erro ao editar pedido da mesa: ${mutationResult.error.message}`);
       return;
     }
-
-    await loadOnlineTableData();
-    if (logGenericEdit) logAudit("Pedido da mesa editado online", `${table.name}: ${actionLabel}.`);
-    const historyError = await recordTableItemRemovals(table, previousItems, nextItems);
-    notify(historyError ? `Pedido atualizado, mas o historico online falhou: ${historyError}` : "Pedido da mesa atualizado.", 7000);
-    renderApp();
-    return;
   }
 
   state.tables = state.tables.map((entry) =>
