@@ -4772,6 +4772,7 @@ function bindModalLayerEvents(root) {
   root.querySelectorAll("[data-close-modal]").forEach((button) => button.addEventListener("click", closeModal));
   root.querySelectorAll("[data-open-modal]").forEach((button) => button.addEventListener("click", () => openModalFromButton(button)));
   const search = root.querySelector("[data-search]");
+  if (search) search.value = searchTerm;
   search?.addEventListener("input", (event) => {
     searchTerm = event.currentTarget.value;
     const cursor = event.currentTarget.selectionStart ?? searchTerm.length;
@@ -4780,8 +4781,12 @@ function bindModalLayerEvents(root) {
       if (currentModal?.type !== "table") return;
       renderModalLayer();
       const nextSearch = document.querySelector("#modal-root [data-search]");
-      nextSearch?.focus();
-      nextSearch?.setSelectionRange(cursor, cursor);
+      if (nextSearch) {
+        nextSearch.value = searchTerm;
+        nextSearch.focus();
+        const position = Math.min(cursor, nextSearch.value.length);
+        nextSearch.setSelectionRange(position, position);
+      }
     }, 120);
   });
   root.querySelector("#payment-recovery-form")?.addEventListener("submit", (event) => {
