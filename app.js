@@ -79,6 +79,7 @@ const navItems = [
   { id: "pos", label: "Balcao", icon: "cart" },
   { id: "tables", label: "Mesas", icon: "tables" },
   { id: "sales", label: "Vendas", icon: "chart" },
+  { id: "product-sales", label: "Vendas por produto", icon: "chart", permission: "sales" },
   { id: "simulation", label: "Simulador", icon: "simulation", permission: "sales" },
   { id: "cash", label: "Caixa", icon: "cash" },
   { id: "stock", label: "Estoque", icon: "boxes" },
@@ -645,7 +646,7 @@ const REALTIME_VIEW_AREAS = {
   tables: ["tables", "pos"],
   stock: ["stock", "catalog", "pos", "tables"],
   clients: ["clients", "pos", "tables"],
-  sales: ["dashboard", "sales", "reports"],
+  sales: ["dashboard", "sales", "product-sales", "reports"],
   cash: ["dashboard", "cash", "sales"],
   suppliers: ["suppliers", "dashboard"],
   settings: ["settings"],
@@ -1116,7 +1117,7 @@ function setView(view) {
   categoryFilter = "Todos";
   if (view !== "stock") stockSortMode = "default";
   renderCurrentView();
-  if (["dashboard", "sales", "cash", "reports"].includes(view) && isOnlineSession()) {
+  if (["dashboard", "sales", "product-sales", "cash", "reports"].includes(view) && isOnlineSession()) {
     void refreshOperationalView({ force: true });
   }
   if (["pos", "sales", "cash"].includes(view) && !mercadoPagoPointStatus.checked) {
@@ -4166,7 +4167,7 @@ async function refreshSalesFromCloud({ silent = false, recent = false, refreshAu
         saveState();
       }
       result = Boolean(salesLoaded && cashLoaded);
-      const activeDataView = ["dashboard", "sales", "cash", "reports"].includes(currentView);
+      const activeDataView = ["dashboard", "sales", "product-sales", "cash", "reports"].includes(currentView);
       const activeControl = document.activeElement?.matches?.("input, textarea, select, [contenteditable='true']");
       if (session && activeDataView) {
         if (!realtimeInteractionLocked() && !activeControl) renderApp();
@@ -4657,7 +4658,7 @@ function renderApp() {
   if (!hasPermission(currentView)) {
     currentView = visibleNav()[0]?.id || "dashboard";
   }
-  if (["dashboard", "sales", "cash", "reports"].includes(currentView)) {
+  if (["dashboard", "sales", "product-sales", "cash", "reports"].includes(currentView)) {
     operationalRefreshRenderPending = false;
   }
 
@@ -4857,6 +4858,7 @@ function topbarSubtitle(view) {
     pos: "Venda de balcao com botoes grandes e categorias.",
     tables: "Mapa de mesas, comandas abertas e fechamento.",
     sales: "Historico de vendas e formas de pagamento.",
+    "product-sales": "Quantidade vendida hoje por produto, com busca.",
     simulation: "Teste produtos e valores sem movimentar vendas ou estoque.",
     cash: "Abertura, movimentacoes e fechamento do caixa.",
     stock: "Controle de saldo e reposicao.",
@@ -4879,6 +4881,7 @@ function renderView() {
     pos: renderPos,
     tables: renderTables,
     sales: renderSales,
+    "product-sales": renderProductSalesToday,
     simulation: renderSalesSimulation,
     cash: renderCash,
     stock: renderStock,
@@ -7878,6 +7881,110 @@ function combineItems(baseItems, extraItems) {
     else next.push({ ...item });
   });
   return next;
+}
+
+function normalizeSalesProductSearch(value) {
+  return String(value || "")
+    .toLocaleLowerCase("pt-BR")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "");
+}
+
+function productSalesTodaySummary() {
+  const sales = salesForDateKey(localDateKey()).filter(isFinancialSale);
+  const products = new Map();
+  const saleIds = new Set();
+
+  sales.forEach((sale) => {
+    (sale.items || []).forEach((item) => {
+      const itemQty = Number(item.qty || 0);
+      if (!Number.isFinite(itemQty) || itemQty <= 0) return;
+
+      const product = state.products.find((entry) => entry.id === item.productId);
+      const name = product?.name || item.name || "Produto sem nome";
+      const key = item.productId ? `product:${item.productId}` : `name:${normalizeSalesProductSearch(name)}`;
+      const entry = products.get(key) || {
+        name,
+        category: product?.category || "Sem categoria",
+        searchText: "",
+        qty: 0,
+        saleIds: new Set(),
+      };
+      entry.qty += itemQty;
+      entry.searchText = `${entry.searchText} ${name} ${item.name || ""}`;
+      entry.saleIds.add(sale.id);
+      products.set(key, entry);
+      saleIds.add(sale.id);
+    });
+  });
+
+  const rows = [...products.values()]
+    .map((entry) => ({
+      ...entry,
+      searchKey: normalizeSalesProductSearch(entry.searchText),
+      sales: entry.saleIds.size,
+    }))
+    .sort((a, b) => b.qty - a.qty || a.name.localeCompare(b.name, "pt-BR"));
+
+  return {
+    rows,
+    sales: saleIds.size,
+    totalUnits: rows.reduce((sum, entry) => sum + entry.qty, 0),
+  };
+}
+
+function renderProductSalesToday() {
+  const summary = productSalesTodaySummary();
+  const term = normalizeSalesProductSearch(searchTerm.trim());
+  const products = term ? summary.rows.filter((product) => product.searchKey.includes(term)) : summary.rows;
+
+  return `
+    <div class="section-title">
+      <div>
+        <h2>Vendas por produto</h2>
+        <p>Quantidade vendida hoje, ${formatDateKeyBr(localDateKey())}. Vendas canceladas e zeradas nao entram.</p>
+      </div>
+    </div>
+    <div class="grid stats">
+      ${metric("Unidades vendidas hoje", qty(summary.totalUnits), "Inclui vendas no dinheiro, cartao, Pix e fiado", "UN")}
+      ${metric("Produtos diferentes", summary.rows.length, "Itens com quantidade vendida hoje", "PR")}
+      ${metric("Vendas com produtos", summary.sales, "Atendimentos que incluem ao menos um produto", "VD")}
+    </div>
+    <section class="card pad" style="margin-top: 16px;">
+      <label class="field">
+        <span>Buscar produto</span>
+        <input class="field-input search" data-search type="search" placeholder="Digite o nome do produto" />
+      </label>
+      <p class="hint">${term ? `${products.length} produto(s) encontrado(s).` : "Digite parte do nome para localizar a quantidade vendida hoje."}</p>
+    </section>
+    <section class="card" style="margin-top: 16px;">
+      <div class="card-head">
+        <h2 class="card-title">Produtos vendidos hoje</h2>
+        <strong>${products.length} produto(s)</strong>
+      </div>
+      ${
+        products.length
+          ? `<div class="table-wrap">
+              <table>
+                <thead><tr><th>Produto</th><th>Categoria</th><th>Quantidade hoje</th><th>Vendas</th></tr></thead>
+                <tbody>
+                  ${products
+                    .map(
+                      (product) => `<tr>
+                        <td><strong>${escapeHtml(product.name)}</strong></td>
+                        <td>${escapeHtml(product.category)}</td>
+                        <td><strong>${qty(product.qty)}</strong></td>
+                        <td>${product.sales}</td>
+                      </tr>`,
+                    )
+                    .join("")}
+                </tbody>
+              </table>
+            </div>`
+          : `<div class="empty">${term ? "Nenhum produto com esse nome foi vendido hoje." : "Ainda nao ha produtos vendidos hoje."}</div>`
+      }
+    </section>
+  `;
 }
 
 function renderSales() {
