@@ -11196,6 +11196,8 @@ function renderPrintTicketsModal() {
   const ticketJob = selectedPrinter ? loadPointTicketJob(sale.id, selectedPrinter) : {};
   const acceptedCount = Object.values(ticketJob.units || {}).filter((unit) => unit.status === "on_terminal").length;
   const pendingCount = Object.values(ticketJob.units || {}).filter((unit) => unit.actionId && unit.status !== "on_terminal" && !isTerminalPrintFailure(unit.status)).length;
+  const nextTicketIndex = Array.from({ length: ticketCount }, (_, index) => index).findIndex((index) => ticketJob.units?.[index]?.status !== "on_terminal");
+  const nextTicketStatus = nextTicketIndex >= 0 ? ticketJob.units?.[nextTicketIndex]?.status : "";
   const receiptRecord = pointReceiptPrintRecord(sale, selectedPrinter);
   const receiptAccepted = receiptRecord?.status === "on_terminal";
   const receiptNoLogoRecord = ticketJob.receiptNoLogo || null;
@@ -11216,9 +11218,9 @@ function renderPrintTicketsModal() {
         <div class="summary-row"><span>Pagamento</span><strong>${paymentDisplay(sale)}</strong></div>
         <div class="summary-row total"><span>Fichas</span><strong>${ticketCount}</strong></div>
       </div>
-      ${sale.isSimulation ? '<div class="notice warning">Fichas de teste: nenhuma venda sera salva e nenhum produto sera baixado do estoque. A Point recebe uma ficha por vez; o app aguarda a liberacao da fila antes de enviar a proxima.</div>' : `<p>${
+      ${sale.isSimulation ? '<div class="notice warning">Fichas de teste: nenhuma venda sera salva e nenhum produto sera baixado do estoque. Envie uma ficha por clique e aguarde o papel sair antes de enviar a proxima.</div>' : `<p>${
         ticketCount
-          ? "As fichas sao enviadas uma por vez. O app espera a Point concluir a impressao antes de mandar a seguinte."
+          ? "A Point aceita uma ficha pendente por vez. Clique para enviar uma ficha; quando o papel sair, clique novamente para enviar a proxima."
           : "Esta venda nao possui ficha individual de produto. Envie o recibo para a Point ou imprima uma copia no computador."
       }</p>`}
       <label class="field">
@@ -11252,8 +11254,8 @@ function renderPrintTicketsModal() {
         <button class="btn secondary" type="button" data-send-point-receipt-no-logo="${sale.id}" ${pointActionsDisabled || receiptNoLogoAccepted ? "disabled" : ""}>${icon("print")} ${receiptNoLogoAccepted ? "Teste sem logo recebido" : receiptNoLogoRecord?.actionId ? "Consultar teste sem logo" : "Testar recibo sem logo"}</button>
       `}
       <button class="btn secondary" type="button" data-print-last-tickets="${sale.id}" ${ticketCount ? "" : "disabled"}>${icon("print")} Imprimir pelo navegador</button>
-      ${acceptedCount ? `<button class="btn secondary" type="button" data-reprint-point-tickets="${sale.id}" ${pointActionsDisabled ? "disabled" : ""}>${icon("print")} Reimprimir todas na Point</button>` : ""}
-      <button class="btn primary" type="button" data-send-point-tickets="${sale.id}" ${pointTicketDisabled ? "disabled" : ""}>${icon("print")} ${pendingCount ? "Consultar fila" : acceptedCount ? "Enviar restantes" : sale.isSimulation ? "Enviar fichas de teste" : "Enviar fichas em lote"}</button>
+      ${acceptedCount ? `<button class="btn secondary" type="button" data-reprint-point-tickets="${sale.id}" ${pointActionsDisabled ? "disabled" : ""}>${icon("print")} Reimprimir fichas na Point</button>` : ""}
+      <button class="btn primary" type="button" data-send-point-tickets="${sale.id}" ${pointTicketDisabled ? "disabled" : ""}>${icon("print")} ${pendingCount ? "Verificar ficha pendente" : nextTicketStatus === "error" || isTerminalPrintFailure(nextTicketStatus) ? "Tentar ficha novamente" : acceptedCount ? "Enviar próxima ficha" : sale.isSimulation ? "Enviar 1ª ficha de teste" : "Enviar 1ª ficha"}</button>
     </div>
   `;
 }
@@ -17591,25 +17593,25 @@ async function sendSaleTicketsToPoint(saleId) {
   const job = loadPointTicketJob(saleId, printer);
   job.batchId = job.batchId || uuid();
   job.units = job.units && typeof job.units === "object" ? job.units : {};
-  let accessToken = "";
   let problem = "";
-  let blockedAt = -1;
-  let blockedByPending = false;
+  const index = units.findIndex((_, unitIndex) => job.units[unitIndex]?.status !== "on_terminal");
   try {
-    accessToken = await onlineAccessToken();
+    const accessToken = await onlineAccessToken();
     if (!accessToken) throw new Error("Sessao online ausente. Entre novamente no app.");
-    for (let index = 0; index < units.length; index += 1) {
+    if (index < 0) {
+      problem = `As ${units.length} fichas ja foram enviadas. Confira se todas sairam impressas.`;
+    } else {
       let record = job.units[index];
-      if (record?.status === "on_terminal") continue;
-      if (isTerminalPrintFailure(record?.status)) record = null;
+      if (isTerminalPrintFailure(record?.status) || record?.status === "error") record = null;
       if (!record) {
         record = { idempotencyKey: uuid(), status: "creating" };
         job.units[index] = record;
       }
+
       if (!record.actionId) {
         record.status = "creating";
         savePointTicketJob(saleId, printer, job);
-        setPointTicketProgress(`Preparando ficha ${index + 1} de ${units.length}...`);
+        setPointTicketProgress(`Preparando somente a ficha ${index + 1} de ${units.length}...`);
         const ticket = {
           ticketNumber: index + 1,
           subtype: "image",
@@ -17617,39 +17619,34 @@ async function sendSaleTicketsToPoint(saleId) {
           idempotencyKey: record.idempotencyKey,
           externalReference: `ticket-${sale.id.slice(-8)}-${job.batchId.slice(0, 12)}-${index + 1}`,
         };
-        let result = null;
-        for (let attempt = 0; attempt < 8; attempt += 1) {
-          try {
-            const results = await createMercadoPagoPrintActions({
-              terminalId: printer.terminalId,
-              accountKey: printer.accountKey,
-              tickets: [ticket],
-              accessToken,
-            });
-            result = results[0];
-            if (result?.ok || !/already\s+a\s+queued order|queued order on the terminal/i.test(result?.message || "")) break;
-          } catch (error) {
-            if (!/already\s+a\s+queued order|queued order on the terminal/i.test(error.message || "")) throw error;
-            if (attempt === 7) {
-              result = { ok: false, message: error.message };
-              break;
-            }
+        let result;
+        try {
+          const results = await createMercadoPagoPrintActions({
+            terminalId: printer.terminalId,
+            accountKey: printer.accountKey,
+            tickets: [ticket],
+            accessToken,
+          });
+          result = results[0];
+        } catch (error) {
+          if (/already\s+a\s+queued order|queued order on the terminal/i.test(error.message || "")) {
+            record.status = "error";
+            record.error = "A Point ainda esta imprimindo outra ficha. Aguarde o papel sair e toque novamente para tentar esta ficha.";
+            record.updatedAt = new Date().toISOString();
+            savePointTicketJob(saleId, printer, job);
+            throw new Error(record.error);
           }
-          if (attempt < 7) {
-            setPointTicketProgress(`A Point esta ocupada com outro pedido. Aguardando para enviar a ficha ${index + 1}...`);
-            await new Promise((resolve) => setTimeout(resolve, MP_POLL_INTERVAL_MS));
-          }
+          throw error;
         }
         const actionId = result?.id || result?.action_id;
         if (!result?.ok || !actionId) {
           record.status = "error";
           record.error = /already\s+a\s+queued order|queued order on the terminal/i.test(result?.message || "")
-            ? "A Point ainda tem outro pedido na fila. Aguarde a maquininha concluir a operacao e tente novamente."
+            ? "A Point ainda esta imprimindo outra ficha. Aguarde o papel sair e toque novamente para tentar esta ficha."
             : result?.message || "A impressao nao foi aceita pelo Mercado Pago.";
           record.updatedAt = new Date().toISOString();
           savePointTicketJob(saleId, printer, job);
-          blockedAt = index;
-          break;
+          throw new Error(record.error);
         }
         record.actionId = String(actionId);
         record.status = pointPrintActionStatus(result) || "created";
@@ -17659,45 +17656,31 @@ async function sendSaleTicketsToPoint(saleId) {
       }
 
       if (record.actionId && record.status !== "on_terminal") {
-        setPointTicketProgress(`Aguardando a Point imprimir a ficha ${index + 1} de ${units.length} antes de enviar a proxima...`);
+        setPointTicketProgress(`Verificando a ficha ${index + 1} de ${units.length}...`);
         const result = await waitForPointPrintAction(record.actionId, printer.accountKey, accessToken, saleId, printer, record, job);
         if (result.accepted) {
           record.status = "on_terminal";
           record.updatedAt = new Date().toISOString();
           savePointTicketJob(saleId, printer, job);
-          continue;
-        }
-        if (result.failed) {
+        } else if (result.failed) {
           record.status = result.status || "error";
           record.error = `A Point recusou a ficha (status ${record.status}).`;
           record.updatedAt = new Date().toISOString();
           savePointTicketJob(saleId, printer, job);
-          blockedAt = index;
-          break;
+          throw new Error(record.error);
+        } else {
+          throw new Error(`A ficha ${index + 1} ainda esta sendo processada. Toque em Verificar ficha pendente; a proxima nao sera enviada antes desta.`);
         }
-        blockedAt = index;
-        blockedByPending = true;
-        break;
       }
-    }
 
-    const accepted = units.filter((_, index) => job.units[index]?.status === "on_terminal").length;
-    const failed = units.filter((_, index) => isTerminalPrintFailure(job.units[index]?.status) || (!job.units[index]?.actionId && job.units[index]?.status === "error")).length;
-    const failedDetails = units
-      .map((item, index) => ({ item, record: job.units[index], index }))
-      .filter(({ record }) => isTerminalPrintFailure(record?.status) || (!record?.actionId && record?.status === "error"))
-      .map(({ item, record, index }) => `Ficha ${index + 1} (${item.name}): ${record.error || record.status}`)
-      .join("; ");
-    problem = accepted === units.length
-      ? `A Point recebeu as ${accepted} fichas, enviadas uma por vez. Confira a saida do papel.`
-      : blockedByPending
-        ? `${accepted} de ${units.length} fichas recebidas. A ficha ${blockedAt + 1} ainda esta na fila; as seguintes nao foram enviadas. Consulte a fila novamente quando a Point liberar a impressao.`
-        : `${accepted} de ${units.length} fichas recebidas pela Point; ${failed} com falha.${failedDetails ? ` Falhas: ${failedDetails}.` : ""} ${blockedAt >= 0 ? `A fila parou na ficha ${blockedAt + 1}; as seguintes nao foram enviadas. Aguarde a Point e tente novamente.` : "Reenvie as fichas que falharam."}`;
+      const accepted = units.filter((_, unitIndex) => job.units[unitIndex]?.status === "on_terminal").length;
+      problem = accepted === units.length
+        ? `Ultima ficha enviada. As ${accepted} fichas foram encaminhadas individualmente; confira se todos os papeis sairam.`
+        : `Ficha ${index + 1} de ${units.length} enviada para a Point. Aguarde o papel sair e toque em Enviar próxima ficha. As demais ainda nao foram enviadas.`;
+    }
   } catch (error) {
     const accepted = Object.values(job.units).filter((record) => record?.status === "on_terminal").length;
-    problem = accepted
-      ? `${accepted} de ${units.length} ficha(s) chegaram à Point. ${error.message}`
-      : error.message || "Falha ao enviar as fichas para a Point.";
+    problem = `${accepted} de ${units.length} ficha(s) confirmadas na Point. ${error.message || "Falha ao enviar a ficha."}`;
   } finally {
     pointTicketPrintInProgress = false;
     setPointTicketProgress(problem);
@@ -17717,7 +17700,7 @@ async function reprintSaleTicketsToPoint(saleId) {
     notify("Nao ha fichas desta venda ja recebidas pela Point para reimprimir.");
     return;
   }
-  if (!confirm(`Enviar novamente todas as ${count} ficha(s) desta venda para ${printer.label}? Isso pode imprimir fichas repetidas.`)) return;
+  if (!confirm(`Preparar a reimpressao das ${count} ficha(s) em ${printer.label}? O app vai enviar uma ficha por vez. Aguarde cada papel sair e toque em "Enviar proxima ficha" para continuar. Isso pode imprimir fichas repetidas.`)) return;
 
   const previousRuns = Array.isArray(job.previousRuns) ? job.previousRuns : [];
   previousRuns.push({ batchId: job.batchId || "anterior", sentAt: new Date().toISOString(), units: structuredClone(job.units || {}) });
