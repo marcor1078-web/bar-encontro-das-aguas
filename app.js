@@ -5,6 +5,7 @@ const MP_PENDING_ORDER_KEY = "barcontrol:mercadopago-pending-order";
 const MP_SELECTED_TERMINAL_KEY = "barcontrol:mercadopago-selected-terminal";
 const MP_PRINT_TERMINAL_KEY = "barcontrol:mercadopago-print-terminal";
 const MP_TICKET_JOBS_PREFIX = "barcontrol:mercadopago-ticket-jobs:";
+const MP_TICKET_FORMAT = "custom-text-v2";
 const PAYMENT_TERMINAL_KEY = "barcontrol:selected-payment-terminal";
 const DEVICE_KEY_STORAGE = "barcontrol:device-key";
 const MP_REQUEST_TIMEOUT_MS = 20 * 1000;
@@ -1902,6 +1903,26 @@ function savePointTicketJob(saleId, printer, job) {
   localStorage.setItem(key, JSON.stringify(job));
 }
 
+function loadCurrentPointTicketJob(saleId, printer) {
+  const job = loadPointTicketJob(saleId, printer);
+  if (job.ticketFormat === MP_TICKET_FORMAT) return job;
+  const previousRuns = Array.isArray(job.previousRuns) ? job.previousRuns : [];
+  if (Object.keys(job.units || {}).length) {
+    previousRuns.push({
+      batchId: job.batchId || "anterior",
+      sentAt: new Date().toISOString(),
+      format: job.ticketFormat || "anterior",
+      units: structuredClone(job.units || {}),
+    });
+  }
+  job.previousRuns = previousRuns.slice(-10);
+  job.batchId = uuid();
+  job.units = {};
+  job.ticketFormat = MP_TICKET_FORMAT;
+  savePointTicketJob(saleId, printer, job);
+  return job;
+}
+
 function pointReceiptPrintRecord(sale, printer = selectedPointTicketPrinter()) {
   if (!sale || !printer) return null;
   return loadPointTicketJob(sale.id, printer).receipt || null;
@@ -2518,31 +2539,16 @@ async function buildPointTicketImage({ sale, item, ticketNumber, ticketCount }) 
   return canvas.toDataURL("image/png").split(",")[1];
 }
 
-async function createMercadoPagoPrintActions({ terminalId, accountKey = "primary", tickets, accessToken }) {
-  const body = JSON.stringify({ terminalId, accountKey, tickets });
-  if (body.length > 3_800_000) {
-    throw new Error("As imagens das fichas ultrapassam o limite seguro de envio conjunto. Use a impressao pelo navegador para este lote.");
-  }
+async function createMercadoPagoPrintAction({ terminalId, accountKey = "primary", subtype, content, ticketNumber = 1, externalReference, idempotencyKey, accessToken }) {
+  const body = JSON.stringify({ terminalId, accountKey, subtype, content, ticketNumber, externalReference, idempotencyKey });
   const { response, data } = await fetchJsonWithTimeout("/api/mercadopago/print-ticket", {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${accessToken}` },
     body,
   });
   if (!response.ok) throw new Error(describeMercadoPagoError(data));
-  if (!Array.isArray(data.results)) throw new Error("O Mercado Pago nao retornou o resultado do lote de impressoes.");
-  return data.results;
-}
-
-async function createMercadoPagoPrintAction({ terminalId, accountKey = "primary", subtype, content, ticketNumber = 1, externalReference, idempotencyKey, accessToken }) {
-  const results = await createMercadoPagoPrintActions({
-    terminalId,
-    accountKey,
-    accessToken,
-    tickets: [{ subtype, content, ticketNumber, externalReference, idempotencyKey }],
-  });
-  const result = results[0];
-  if (!result?.ok) throw new Error(result?.message || "O Mercado Pago recusou a impressao.");
-  return result;
+  if (!data?.id && !data?.action_id) throw new Error("O Mercado Pago nao retornou o identificador da impressao.");
+  return data;
 }
 
 async function getMercadoPagoCustomPrintStatus(actionId, accountKey, accessToken) {
@@ -11193,7 +11199,7 @@ function renderPrintTicketsModal() {
   const ticketCount = ticketUnitList(sale).length;
   const printers = pointTicketPrinterOptions();
   const selectedPrinter = selectedPointTicketPrinter();
-  const ticketJob = selectedPrinter ? loadPointTicketJob(sale.id, selectedPrinter) : {};
+  const ticketJob = selectedPrinter ? loadCurrentPointTicketJob(sale.id, selectedPrinter) : {};
   const acceptedCount = Object.values(ticketJob.units || {}).filter((unit) => unit.status === "on_terminal").length;
   const pendingCount = Object.values(ticketJob.units || {}).filter((unit) => unit.actionId && unit.status !== "on_terminal" && !isTerminalPrintFailure(unit.status)).length;
   const nextTicketIndex = Array.from({ length: ticketCount }, (_, index) => index).findIndex((index) => ticketJob.units?.[index]?.status !== "on_terminal");
@@ -11223,6 +11229,7 @@ function renderPrintTicketsModal() {
           ? "A Point aceita uma ficha pendente por vez. Clique para enviar uma ficha; quando o papel sair, clique novamente para enviar a proxima."
           : "Esta venda nao possui ficha individual de produto. Envie o recibo para a Point ou imprima uma copia no computador."
       }</p>`}
+      ${ticketCount ? '<p class="hint">Modo de compatibilidade: ficha em texto com nome da empresa e CNPJ; a imagem da logo fica desativada neste envio.</p>' : ""}
       <label class="field">
         <span>Maquininha Point</span>
         <select data-point-ticket-printer ${printers.length ? "" : "disabled"}>
@@ -17590,7 +17597,7 @@ async function sendSaleTicketsToPoint(saleId) {
   pointTicketPrintSaleId = saleId;
   const sendButton = document.querySelector(`[data-send-point-tickets="${CSS.escape(saleId)}"]`);
   if (sendButton) sendButton.disabled = true;
-  const job = loadPointTicketJob(saleId, printer);
+  const job = loadCurrentPointTicketJob(saleId, printer);
   job.batchId = job.batchId || uuid();
   job.units = job.units && typeof job.units === "object" ? job.units : {};
   let problem = "";
@@ -17614,20 +17621,27 @@ async function sendSaleTicketsToPoint(saleId) {
         setPointTicketProgress(`Preparando somente a ficha ${index + 1} de ${units.length}...`);
         const ticket = {
           ticketNumber: index + 1,
-          subtype: "image",
-          content: await buildPointTicketImage({ sale, item: units[index], ticketNumber: index + 1, ticketCount: units.length }),
+          subtype: "custom",
+          content: buildMercadoPagoCustomTicket({ sale, item: units[index], ticketNumber: index + 1, ticketCount: units.length }),
           idempotencyKey: record.idempotencyKey,
           externalReference: `ticket-${sale.id.slice(-8)}-${job.batchId.slice(0, 12)}-${index + 1}`,
         };
-        let result;
         try {
-          const results = await createMercadoPagoPrintActions({
+          const result = await createMercadoPagoPrintAction({
             terminalId: printer.terminalId,
             accountKey: printer.accountKey,
-            tickets: [ticket],
+            subtype: ticket.subtype,
+            content: ticket.content,
+            ticketNumber: ticket.ticketNumber,
+            externalReference: ticket.externalReference,
+            idempotencyKey: ticket.idempotencyKey,
             accessToken,
           });
-          result = results[0];
+          record.actionId = String(result.id || result.action_id);
+          record.status = pointPrintActionStatus(result) || "created";
+          record.updatedAt = new Date().toISOString();
+          delete record.error;
+          savePointTicketJob(saleId, printer, job);
         } catch (error) {
           if (/already\s+a\s+queued order|queued order on the terminal/i.test(error.message || "")) {
             record.status = "error";
@@ -17638,21 +17652,6 @@ async function sendSaleTicketsToPoint(saleId) {
           }
           throw error;
         }
-        const actionId = result?.id || result?.action_id;
-        if (!result?.ok || !actionId) {
-          record.status = "error";
-          record.error = /already\s+a\s+queued order|queued order on the terminal/i.test(result?.message || "")
-            ? "A Point ainda esta imprimindo outra ficha. Aguarde o papel sair e toque novamente para tentar esta ficha."
-            : result?.message || "A impressao nao foi aceita pelo Mercado Pago.";
-          record.updatedAt = new Date().toISOString();
-          savePointTicketJob(saleId, printer, job);
-          throw new Error(record.error);
-        }
-        record.actionId = String(actionId);
-        record.status = pointPrintActionStatus(result) || "created";
-        record.updatedAt = new Date().toISOString();
-        delete record.error;
-        savePointTicketJob(saleId, printer, job);
       }
 
       if (record.actionId && record.status !== "on_terminal") {
@@ -17693,7 +17692,7 @@ async function reprintSaleTicketsToPoint(saleId) {
   const sale = ticketSaleById(saleId);
   const printer = selectedPointTicketPrinter();
   if (!sale || !printer || pointTicketPrintInProgress) return;
-  const job = loadPointTicketJob(saleId, printer);
+  const job = loadCurrentPointTicketJob(saleId, printer);
   const acceptedCount = Object.values(job.units || {}).filter((unit) => unit.status === "on_terminal").length;
   const count = ticketUnitList(sale).length;
   if (!acceptedCount || !count) {
