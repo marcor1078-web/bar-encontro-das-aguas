@@ -5,6 +5,7 @@ const MP_PENDING_ORDER_KEY = "barcontrol:mercadopago-pending-order";
 const MP_SELECTED_TERMINAL_KEY = "barcontrol:mercadopago-selected-terminal";
 const MP_PRINT_TERMINAL_KEY = "barcontrol:mercadopago-print-terminal";
 const MP_TICKET_JOBS_PREFIX = "barcontrol:mercadopago-ticket-jobs:";
+const MP_TICKET_SALE_SNAPSHOTS_KEY = "barcontrol:mercadopago-ticket-sale-snapshots";
 const MP_TICKET_FORMAT = "custom-text-v2";
 const PAYMENT_TERMINAL_KEY = "barcontrol:selected-payment-terminal";
 const DEVICE_KEY_STORAGE = "barcontrol:device-key";
@@ -2298,7 +2299,7 @@ function buildMercadoPagoCustomTicket({ sale, item, ticketNumber, ticketCount })
     "--------------------------------",
     "{center}{b}ITEM{/b}{/center}",
     `{center}{w}${printSafeText(item.name).slice(0, 32)}{/w}{/center}`,
-    `{center}Unidade ${item.unitIndex} de ${item.qty}{/center}`,
+    `{center}${ticketUnitLabel(item)}{/center}`,
     "--------------------------------",
     `{center}{w}${printSafeText(money(item.unitTotal))}{/w}{/center}`,
     "{br}",
@@ -2484,7 +2485,7 @@ async function buildPointTicketImage({ sale, item, ticketNumber, ticketCount }) 
   if (sale.customerName) addText(`Cliente: ${sale.customerName}`, "13px Arial");
   addRule();
   addText(item.name, "bold 22px Arial", "center", 4);
-  addText(`Unidade ${item.unitIndex} de ${item.qty}`, "bold 14px Arial", "center", 5);
+  addText(ticketUnitLabel(item), "bold 14px Arial", "center", 5);
   addText(money(item.unitTotal), "bold 20px Arial", "center", 7);
   addRule();
   addText("ENTREGAR MEDIANTE ESTA FICHA", "bold 14px Arial", "center", 4);
@@ -4119,7 +4120,17 @@ async function loadOnlineSalesData({ recent = false, includeKitchen = true } = {
     if (!itemsBySale.has(item.sale_id)) itemsBySale.set(item.sale_id, []);
     itemsBySale.get(item.sale_id).push(item);
   });
-  const onlineSales = (salesResult.data || []).map((row) => mapSaleFromDb(row, itemsBySale.get(row.id) || []));
+  const previousSalesById = new Map(state.sales.map((sale) => [sale.id, sale]));
+  const onlineSales = (salesResult.data || []).map((row) => {
+    const sale = mapSaleFromDb(row, itemsBySale.get(row.id) || []);
+    if (!saleHasTicketableItems(sale)) {
+      const previousItems = previousSalesById.get(row.id)?.items;
+      const snapshotItems = loadPointTicketSaleSnapshot(row.id)?.items;
+      const fallbackItems = saleHasTicketableItems({ items: previousItems }) ? previousItems : snapshotItems;
+      if (saleHasTicketableItems({ items: fallbackItems })) sale.items = fallbackItems;
+    }
+    return sale;
+  });
   const onlineSaleIds = new Set(onlineSales.map((sale) => sale.id));
   const preservedSales = recent
     ? state.sales.filter((sale) => sale.syncStatus !== "pending" && Date.parse(sale.date || 0) < Date.parse(salesResult.since))
@@ -6377,6 +6388,7 @@ async function finalizeSale({
   const releaseTable = !splitCompletion || splitCompletion.complete;
 
   applyCartStock(cart);
+  savePointTicketSaleSnapshot(sale);
   state.sales.push(sale);
   const queuedRelations = shouldQueueForCloud
     ? queueOfflineSale(sale, fiadoAmount, {
@@ -16517,6 +16529,10 @@ async function saveExternalPayment(event) {
     }
 
     if (saleItems.length) {
+      savePointTicketSaleSnapshot({ id: saleResult.data.id, date, cashierId: session.id, items: saleItems });
+    }
+
+    if (saleItems.length) {
       const itemsResult = await insertSaleItemsOnline(saleResult.data.id, saleItems);
 
       if (itemsResult.error) {
@@ -16589,6 +16605,7 @@ async function saveExternalPayment(event) {
     terminalLabel,
     externalNote: note,
   };
+  savePointTicketSaleSnapshot(externalSale);
   state.sales.push(externalSale);
   storeDailySalesTotal(localDateKey(externalSale.date), "automatico");
 
@@ -17514,19 +17531,109 @@ async function emailCashClosingReport(cash) {
   return sendSalesReportEmail(sales, period, { silent: true });
 }
 
+function saleHasTicketableItems(sale) {
+  return (sale?.items || []).some((item) => Number(item?.qty ?? item?.quantity ?? 0) > 0);
+}
+
+function loadPointTicketSaleSnapshot(saleId) {
+  try {
+    const snapshots = JSON.parse(localStorage.getItem(MP_TICKET_SALE_SNAPSHOTS_KEY) || "{}");
+    return snapshots?.[saleId] && Array.isArray(snapshots[saleId].items) ? snapshots[saleId] : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePointTicketSaleSnapshot(sale) {
+  if (!sale?.id || !saleHasTicketableItems(sale)) return;
+  try {
+    const snapshots = JSON.parse(localStorage.getItem(MP_TICKET_SALE_SNAPSHOTS_KEY) || "{}");
+    snapshots[sale.id] = {
+      savedAt: sale.date || new Date().toISOString(),
+      items: sale.items.map((item) => ({
+        productId: item.productId || "",
+        name: String(item.name || "Produto"),
+        qty: Number(item.qty ?? item.quantity ?? 0),
+        price: Number(item.price || 0),
+        cost: Number(item.cost || 0),
+        cartKey: item.cartKey || item.productId || "",
+        stockRecipe: item.stockRecipe || [],
+        selection: item.selection || {},
+      })),
+    };
+    const recent = Object.entries(snapshots)
+      .sort((a, b) => Date.parse(b[1]?.savedAt || 0) - Date.parse(a[1]?.savedAt || 0))
+      .slice(0, 250);
+    localStorage.setItem(MP_TICKET_SALE_SNAPSHOTS_KEY, JSON.stringify(Object.fromEntries(recent)));
+  } catch {
+    // Ticket snapshots are a best-effort recovery copy; the sale itself remains authoritative.
+  }
+}
+
 function ticketUnitList(sale) {
-  return (sale?.items || []).flatMap((item) =>
-    Array.from({ length: Number(item.qty || 0) }, (_, index) => ({
-      ...item,
-      unitIndex: index + 1,
-      unitTotal: Number(item.price || 0),
-    })),
-  );
+  return (sale?.items || []).flatMap((item) => {
+    const quantity = Number(item.qty ?? item.quantity ?? 0);
+    if (!Number.isFinite(quantity) || quantity <= 0) return [];
+    const count = Math.ceil(quantity);
+    return Array.from({ length: count }, (_, index) => {
+      const ticketQuantity = Math.min(1, Math.max(0, quantity - index));
+      return {
+        ...item,
+        unitIndex: index + 1,
+        ticketQuantity,
+        unitTotal: Number(item.price || 0) * ticketQuantity,
+      };
+    });
+  });
+}
+
+function ticketUnitLabel(item) {
+  if (Number(item.ticketQuantity) < 1) return `Quantidade ${qty(item.ticketQuantity)}`;
+  return `Unidade ${item.unitIndex} de ${Math.ceil(Number(item.qty || 0))}`;
 }
 
 function ticketSaleById(saleId) {
   if (simulationResult?.sale?.id === saleId) return simulationResult.sale;
-  return state.sales.find((item) => item.id === saleId) || null;
+  const sale = state.sales.find((item) => item.id === saleId) || null;
+  if (!sale || saleHasTicketableItems(sale)) return sale;
+  const snapshot = loadPointTicketSaleSnapshot(saleId);
+  return saleHasTicketableItems(snapshot) ? { ...sale, items: snapshot.items } : sale;
+}
+
+async function refreshPointTicketSaleItems(sale) {
+  if (!sale || sale.isSimulation) return sale;
+  let onlineItems = [];
+  if (isOnlineSession() && supabaseClient) {
+    const result = await supabaseClient.from("sale_items").select("*").eq("sale_id", sale.id);
+    if (result.error && !saleHasTicketableItems(sale)) {
+      throw new Error(`Nao consegui carregar os produtos desta venda no Supabase: ${result.error.message}`);
+    }
+    onlineItems = (result.data || []).map((item) => ({
+      productId: item.product_id,
+      name: item.name,
+      qty: Number(item.qty || 0),
+      price: Number(item.price || 0),
+      cost: Number(item.cost || 0),
+      cartKey: item.cart_key || item.product_id || "",
+      stockRecipe: normalizeStockRecipe(item.stock_recipe),
+      selection: item.selection && typeof item.selection === "object" ? item.selection : {},
+    }));
+  }
+  const snapshotItems = loadPointTicketSaleSnapshot(sale.id)?.items || [];
+  const items = saleHasTicketableItems({ items: onlineItems })
+    ? onlineItems
+    : saleHasTicketableItems(sale)
+      ? sale.items
+      : snapshotItems;
+  if (!saleHasTicketableItems({ items })) return sale;
+
+  const updatedSale = { ...sale, items };
+  if (state.sales.some((item) => item.id === sale.id)) {
+    state.sales = state.sales.map((item) => (item.id === sale.id ? updatedSale : item));
+    saveState();
+  }
+  savePointTicketSaleSnapshot(updatedSale);
+  return updatedSale;
 }
 
 function openSaleTicketModal(saleId) {
@@ -17534,7 +17641,15 @@ function openSaleTicketModal(saleId) {
   pointTicketPrintMessage = "";
   currentModal = { type: "printTickets", id: saleId };
   renderModalLayer();
-  void loadMercadoPagoPointStatus(true).then(() => {
+  const sale = ticketSaleById(saleId);
+  void Promise.allSettled([
+    loadMercadoPagoPointStatus(true),
+    sale && !sale.isSimulation ? refreshPointTicketSaleItems(sale) : Promise.resolve(sale),
+  ]).then((results) => {
+    const refreshResult = results[1];
+    if (refreshResult.status === "rejected") {
+      setPointTicketProgress(refreshResult.reason?.message || "Nao consegui carregar os itens desta venda.");
+    }
     if (currentModal?.type === "printTickets" && currentModal.id === saleId && !pointTicketPrintInProgress) renderModalLayer();
   });
 }
@@ -17573,11 +17688,10 @@ function setPointTicketProgress(message) {
 
 async function sendSaleTicketsToPoint(saleId) {
   if (pointTicketPrintInProgress) return;
-  const sale = ticketSaleById(saleId);
+  let sale = ticketSaleById(saleId);
   const printer = selectedPointTicketPrinter();
-  const units = ticketUnitList(sale);
-  if (!sale || !units.length) {
-    notify("Esta venda nao tem fichas individuais para enviar.");
+  if (!sale) {
+    notify("Nao encontrei essa venda para enviar as fichas.");
     return;
   }
   if (!printer) {
@@ -17588,11 +17702,6 @@ async function sendSaleTicketsToPoint(saleId) {
     notify("Entre no app com uma conta online e confira a conexao para imprimir na Point.");
     return;
   }
-  if (units.length > 30) {
-    notify("Para esta quantidade, use a impressao pelo navegador e evite criar uma fila longa na Point.");
-    return;
-  }
-
   pointTicketPrintInProgress = true;
   pointTicketPrintSaleId = saleId;
   const sendButton = document.querySelector(`[data-send-point-tickets="${CSS.escape(saleId)}"]`);
@@ -17601,8 +17710,18 @@ async function sendSaleTicketsToPoint(saleId) {
   job.batchId = job.batchId || uuid();
   job.units = job.units && typeof job.units === "object" ? job.units : {};
   let problem = "";
-  const index = units.findIndex((_, unitIndex) => job.units[unitIndex]?.status !== "on_terminal");
+  let units = [];
   try {
+    setPointTicketProgress("Confirmando os produtos da venda...");
+    sale = await refreshPointTicketSaleItems(sale);
+    units = ticketUnitList(sale);
+    if (!units.length) {
+      throw new Error("Nao encontrei itens de produto vinculados a esta venda. Atualize o historico de vendas e tente novamente; nenhum pedido foi enviado a maquininha.");
+    }
+    if (units.length > 30) {
+      throw new Error("Para esta quantidade, use a impressao pelo navegador e evite criar uma fila longa na Point.");
+    }
+    const index = units.findIndex((_, unitIndex) => job.units[unitIndex]?.status !== "on_terminal");
     const accessToken = await onlineAccessToken();
     if (!accessToken) throw new Error("Sessao online ausente. Entre novamente no app.");
     if (index < 0) {
@@ -17679,7 +17798,9 @@ async function sendSaleTicketsToPoint(saleId) {
     }
   } catch (error) {
     const accepted = Object.values(job.units).filter((record) => record?.status === "on_terminal").length;
-    problem = `${accepted} de ${units.length} ficha(s) confirmadas na Point. ${error.message || "Falha ao enviar a ficha."}`;
+    problem = units.length
+      ? `${accepted} de ${units.length} ficha(s) confirmadas na Point. ${error.message || "Falha ao enviar a ficha."}`
+      : error.message || "Falha ao localizar os itens da venda.";
   } finally {
     pointTicketPrintInProgress = false;
     setPointTicketProgress(problem);
@@ -17837,7 +17958,7 @@ function printSaleTicketsIndividual(saleId) {
           <h2>FICHA ${index + 1} DE ${units.length}</h2>
           <div class="line"></div>
           <div class="item-name">${escapeHtml(item.name)}</div>
-          <div class="item-meta">Unidade ${item.unitIndex} de ${item.qty}</div>
+          <div class="item-meta">${escapeHtml(ticketUnitLabel(item))}</div>
           <div class="line"></div>
           <div class="meta">
             <span>Venda</span><strong>${escapeHtml(sale.id.slice(-8))}</strong>
