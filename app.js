@@ -2552,6 +2552,32 @@ async function createMercadoPagoPrintAction({ terminalId, accountKey = "primary"
   return data;
 }
 
+async function createMercadoPagoPrintActionWhenReady(options) {
+  const retryDelays = [2000, 4000, 7000, 10000];
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const requestOptions = attempt
+        ? {
+            ...options,
+            idempotencyKey: uuid(),
+            externalReference: `${String(options.externalReference || "print").slice(0, 56)}-r${attempt}`,
+          }
+        : options;
+      return await createMercadoPagoPrintAction(requestOptions);
+    } catch (error) {
+      const queueBusy = /already\s+a\s+queued order|queued order on the terminal/i.test(error.message || "");
+      if (!queueBusy || attempt >= retryDelays.length) {
+        if (queueBusy) {
+          throw new Error("A fila da Point continuou ocupada após várias tentativas. Esta ficha não foi enviada; aguarde a maquininha e tente novamente.");
+        }
+        throw error;
+      }
+      setPointTicketProgress(`A Point ainda está processando a ficha anterior. Aguardando para tentar a próxima (${attempt + 1}/${retryDelays.length})...`);
+      await new Promise((resolve) => setTimeout(resolve, retryDelays[attempt]));
+    }
+  }
+}
+
 async function getMercadoPagoCustomPrintStatus(actionId, accountKey, accessToken) {
   const query = new URLSearchParams({ id: actionId, accountKey });
   const { response, data } = await fetchJsonWithTimeout(`/api/mercadopago/print-ticket-status?${query}`, {
@@ -17746,7 +17772,7 @@ async function sendSaleTicketsToPoint(saleId) {
           externalReference: `ticket-${sale.id.slice(-8)}-${job.batchId.slice(0, 12)}-${index + 1}`,
         };
         try {
-          const result = await createMercadoPagoPrintAction({
+          const result = await createMercadoPagoPrintActionWhenReady({
             terminalId: printer.terminalId,
             accountKey: printer.accountKey,
             subtype: ticket.subtype,
@@ -17762,9 +17788,9 @@ async function sendSaleTicketsToPoint(saleId) {
           delete record.error;
           savePointTicketJob(saleId, printer, job);
         } catch (error) {
-          if (/already\s+a\s+queued order|queued order on the terminal/i.test(error.message || "")) {
+          if (/already\s+a\s+queued order|queued order on the terminal|fila da Point continuou ocupada/i.test(error.message || "")) {
             record.status = "error";
-            record.error = "A Point ainda esta imprimindo outra ficha. Aguarde o papel sair e toque novamente para tentar esta ficha.";
+            record.error = error.message || "A Point ainda esta imprimindo outra ficha. Aguarde o papel sair e tente novamente.";
             record.updatedAt = new Date().toISOString();
             savePointTicketJob(saleId, printer, job);
             throw new Error(record.error);
