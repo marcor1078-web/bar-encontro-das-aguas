@@ -11267,6 +11267,7 @@ function renderPrintTicketsModal() {
           ? "A Point aceita uma ficha pendente por vez. Clique para enviar uma ficha; quando o papel sair, clique novamente para enviar a proxima."
           : "Esta venda nao possui ficha individual de produto. Envie o recibo para a Point ou imprima uma copia no computador."
       }</p>`}
+      ${pendingCount ? '<div class="notice warning">A ficha pendente ainda nao foi buscada pela Point. Toque em <strong>Atualizar</strong> na maquininha selecionada; depois volte aqui e toque em <strong>Verificar ficha pendente</strong>. Nao envie a proxima ficha antes da confirmacao.</div>' : ""}
       ${ticketCount ? '<p class="hint">Modo de compatibilidade: ficha em texto com nome da empresa e CNPJ; a imagem da logo fica desativada neste envio.</p>' : ""}
       <label class="field">
         <span>Maquininha Point</span>
@@ -17813,7 +17814,10 @@ async function sendSaleTicketsToPoint(saleId) {
           savePointTicketJob(saleId, printer, job);
           throw new Error(record.error);
         } else {
-          throw new Error(`A ficha ${index + 1} ainda esta sendo processada. Toque em Verificar ficha pendente; a proxima nao sera enviada antes desta.`);
+          const pendingMessage = result.status === "created"
+            ? `A ficha ${index + 1} ainda nao foi buscada pela Point (status created). Toque em Atualizar na maquininha selecionada; depois toque em Verificar ficha pendente aqui. A proxima ficha nao sera enviada antes da confirmacao.`
+            : `A ficha ${index + 1} continua pendente (status ${result.status || "desconhecido"}). Confira a maquininha e toque em Verificar ficha pendente; a proxima nao sera enviada antes da confirmacao.`;
+          throw new Error(pendingMessage);
         }
       }
 
