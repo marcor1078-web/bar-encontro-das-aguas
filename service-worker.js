@@ -1,4 +1,4 @@
-const CACHE_NAME = "distribuidora-encontro-das-aguas-v155";
+const CACHE_NAME = "distribuidora-encontro-das-aguas-v156";
 const APP_ASSETS = [
   "/",
   "/index.html",

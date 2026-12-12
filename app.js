@@ -592,6 +592,7 @@ let topProductsPeriodDays = 7;
 let suppressBroadcast = false;
 let deferredInstallPrompt = null;
 let searchRenderTimer = null;
+let renderStockAvailabilityCache = null;
 let onlineSalesRefreshInProgress = false;
 let onlineSalesRefreshPromise = null;
 let onlineSalesRefreshQueuedOptions = null;
@@ -3688,9 +3689,16 @@ function productOptionCombinations(product) {
 }
 
 function productAvailableStock(product) {
-  if (!productUsesIngredientStock(product)) return Number(product?.stock || 0);
-  const combinations = productOptionCombinations(product);
-  return combinations.length ? Math.max(...combinations.map((combination) => recipeAvailableStock(combination.recipe))) : 0;
+  if (!product) return 0;
+  if (renderStockAvailabilityCache?.has(product)) return renderStockAvailabilityCache.get(product);
+  const availableStock = !productUsesIngredientStock(product)
+    ? Number(product.stock || 0)
+    : (() => {
+        const combinations = productOptionCombinations(product);
+        return combinations.length ? Math.max(...combinations.map((combination) => recipeAvailableStock(combination.recipe))) : 0;
+      })();
+  renderStockAvailabilityCache?.set(product, availableStock);
+  return availableStock;
 }
 
 function productCanBeSelectedForSale(product) {
@@ -4709,7 +4717,10 @@ function renderApp() {
   const title = navItems.find((item) => item.id === currentView)?.label || "Painel";
   const connection = connectionPresentation();
 
-  app.innerHTML = `
+  const previousStockAvailabilityCache = renderStockAvailabilityCache;
+  renderStockAvailabilityCache = new WeakMap();
+  try {
+    app.innerHTML = `
     <div class="app-shell">
       <aside class="sidebar" id="sidebar">
         <div class="brand-block">
@@ -4791,7 +4802,10 @@ function renderApp() {
       </main>
     </div>
     <div id="modal-root">${currentModal ? renderModal() : ""}</div>
-  `;
+    `;
+  } finally {
+    renderStockAvailabilityCache = previousStockAvailabilityCache;
+  }
 
   bindAppEvents();
   bindViewEvents();
