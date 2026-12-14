@@ -588,6 +588,9 @@ let categoryFilter = "Todos";
 let stockSortMode = "default";
 let reportFilter = { mode: "24h", start: "", end: "" };
 let salesDateFilter = "";
+let productSalesDateFilter = { start: localDateKey(), end: localDateKey() };
+let productSalesQuery = { key: "", sales: null, loading: false, error: "" };
+let productSalesQueryRequestId = 0;
 let topProductsPeriodDays = 7;
 let suppressBroadcast = false;
 let deferredInstallPrompt = null;
@@ -1123,6 +1126,7 @@ function setView(view) {
   if (["dashboard", "sales", "product-sales", "cash", "reports"].includes(view) && isOnlineSession()) {
     void refreshOperationalView({ force: true });
   }
+  if (view === "product-sales") void refreshProductSalesForRange();
   if (["pos", "sales", "cash"].includes(view) && !mercadoPagoPointStatus.checked) {
     loadMercadoPagoPointStatus(true).then(() => {
       if (currentView === view) renderCurrentView();
@@ -5011,6 +5015,24 @@ function bindViewEvents() {
     });
   }
 
+  document.querySelector("[data-product-sales-filter-form]")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const start = String(form.get("startDate") || "");
+    const end = String(form.get("endDate") || "");
+    if (!start || !end || start > end) {
+      notify("Informe um periodo valido: a data inicial deve ser anterior ou igual a data final.");
+      return;
+    }
+    productSalesDateFilter = { start, end };
+    void refreshProductSalesForRange();
+  });
+  document.querySelector("[data-product-sales-today]")?.addEventListener("click", () => {
+    const today = localDateKey();
+    productSalesDateFilter = { start: today, end: today };
+    void refreshProductSalesForRange();
+  });
+
   document.querySelectorAll("[data-open-modal]").forEach((button) => {
     button.addEventListener("click", () => openModalFromButton(button));
   });
@@ -7948,8 +7970,92 @@ function normalizeSalesProductSearch(value) {
     .replace(/[\u0300-\u036f]/g, "");
 }
 
-function productSalesTodaySummary() {
-  const sales = salesForDateKey(localDateKey()).filter(isFinancialSale);
+function productSalesRangeKey(range = productSalesDateFilter) {
+  return `${range.start}:${range.end}`;
+}
+
+function productSalesDateBounds(range) {
+  const startDate = new Date(`${range.start}T00:00:00`);
+  const endDate = new Date(`${range.end}T00:00:00`);
+  if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime()) || range.start > range.end) {
+    throw new Error("Periodo de datas invalido.");
+  }
+  endDate.setDate(endDate.getDate() + 1);
+  return { start: startDate.toISOString(), endExclusive: endDate.toISOString() };
+}
+
+function productSalesSalesForRange(range = productSalesDateFilter) {
+  const key = productSalesRangeKey(range);
+  if (productSalesQuery.key === key && Array.isArray(productSalesQuery.sales)) return productSalesQuery.sales;
+  return state.sales.filter((sale) => {
+    const date = localDateKey(sale.date);
+    return date >= range.start && date <= range.end;
+  });
+}
+
+async function refreshProductSalesForRange() {
+  const range = { ...productSalesDateFilter };
+  const key = productSalesRangeKey(range);
+  const requestId = ++productSalesQueryRequestId;
+  if (!isOnlineSession()) {
+    productSalesQuery = { key, sales: null, loading: false, error: "" };
+    if (currentView === "product-sales") renderCurrentView();
+    return true;
+  }
+
+  productSalesQuery = { key, sales: null, loading: true, error: "" };
+  if (currentView === "product-sales") renderCurrentView();
+
+  try {
+    const bounds = productSalesDateBounds(range);
+    const rows = [];
+    const pageSize = 500;
+    for (let offset = 0; ; offset += pageSize) {
+      const result = await supabaseClient
+        .from("sales")
+        .select("*")
+        .gte("created_at", bounds.start)
+        .lt("created_at", bounds.endExclusive)
+        .order("created_at", { ascending: true })
+        .order("id", { ascending: true })
+        .range(offset, offset + pageSize - 1);
+      if (result.error) throw new Error(result.error.message);
+      rows.push(...(result.data || []));
+      if ((result.data || []).length < pageSize) break;
+    }
+
+    const itemResult = await loadSaleItemsForSaleIds(rows.map((sale) => sale.id));
+    if (itemResult.error) throw new Error(itemResult.error.message);
+    const previousSalesById = new Map(state.sales.map((sale) => [sale.id, sale]));
+    const onlineSales = rows.map((row) => {
+      const sale = mapSaleFromDb(row, itemResult.data || []);
+      if (!saleHasTicketableItems(sale)) {
+        const previousItems = previousSalesById.get(row.id)?.items;
+        const snapshotItems = loadPointTicketSaleSnapshot(row.id)?.items;
+        const fallbackItems = saleHasTicketableItems({ items: previousItems }) ? previousItems : snapshotItems;
+        if (saleHasTicketableItems({ items: fallbackItems })) sale.items = fallbackItems;
+      }
+      return sale;
+    });
+    const onlineSaleIds = new Set(onlineSales.map((sale) => sale.id));
+    const pendingSales = state.sales.filter((sale) => {
+      const date = localDateKey(sale.date);
+      return sale.syncStatus === "pending" && date >= range.start && date <= range.end && !onlineSaleIds.has(sale.id);
+    });
+
+    if (requestId !== productSalesQueryRequestId) return false;
+    productSalesQuery = { key, sales: [...onlineSales, ...pendingSales], loading: false, error: "" };
+  } catch (error) {
+    if (requestId !== productSalesQueryRequestId) return false;
+    productSalesQuery = { key, sales: null, loading: false, error: error.message || "Falha ao consultar as vendas." };
+  }
+
+  if (currentView === "product-sales") renderCurrentView();
+  return !productSalesQuery.error;
+}
+
+function productSalesSummary(salesForRange) {
+  const sales = salesForRange.filter(isFinancialSale);
   const products = new Map();
   const saleIds = new Set();
 
@@ -7992,39 +8098,66 @@ function productSalesTodaySummary() {
 }
 
 function renderProductSalesToday() {
-  const summary = productSalesTodaySummary();
+  const range = productSalesDateFilter;
+  const rangeKey = productSalesRangeKey(range);
+  const summary = productSalesSummary(productSalesSalesForRange(range));
   const term = normalizeSalesProductSearch(searchTerm.trim());
   const products = term ? summary.rows.filter((product) => product.searchKey.includes(term)) : summary.rows;
+  const periodLabel = range.start === range.end
+    ? formatDateKeyBr(range.start)
+    : `${formatDateKeyBr(range.start)} a ${formatDateKeyBr(range.end)}`;
+  const queryMatches = productSalesQuery.key === rangeKey;
+  const isLoading = queryMatches && productSalesQuery.loading;
+  const queryError = queryMatches ? productSalesQuery.error : "";
 
   return `
     <div class="section-title">
       <div>
         <h2>Vendas por produto</h2>
-        <p>Quantidade vendida hoje, ${formatDateKeyBr(localDateKey())}. Vendas canceladas e zeradas nao entram.</p>
+        <p>Quantidade vendida no periodo de ${periodLabel}. Vendas canceladas e zeradas nao entram.</p>
       </div>
     </div>
+    <form class="card pad" data-product-sales-filter-form>
+      <div class="card-head"><h2 class="card-title">Consultar periodo</h2></div>
+      <div class="form-grid">
+        <label class="field">
+          <span>De</span>
+          <input name="startDate" type="date" value="${escapeHtml(range.start)}" required />
+        </label>
+        <label class="field">
+          <span>Ate</span>
+          <input name="endDate" type="date" value="${escapeHtml(range.end)}" required />
+        </label>
+        <div class="toolbar full">
+          <button class="btn primary" type="submit">Consultar</button>
+          <button class="btn secondary" type="button" data-product-sales-today>Hoje</button>
+        </div>
+      </div>
+    </form>
+    ${isLoading ? '<div class="notice compact" role="status">Consultando vendas deste periodo...</div>' : ""}
+    ${queryError ? `<div class="notice warning" role="alert">Nao foi possivel consultar o Supabase: ${escapeHtml(queryError)}. Os dados locais do aparelho podem estar incompletos.</div>` : ""}
     <div class="grid stats">
-      ${metric("Unidades vendidas hoje", qty(summary.totalUnits), "Inclui vendas no dinheiro, cartao, Pix e fiado", "UN")}
-      ${metric("Produtos diferentes", summary.rows.length, "Itens com quantidade vendida hoje", "PR")}
-      ${metric("Vendas com produtos", summary.sales, "Atendimentos que incluem ao menos um produto", "VD")}
+      ${metric("Unidades vendidas", qty(summary.totalUnits), "Inclui dinheiro, cartao, Pix e fiado", "UN")}
+      ${metric("Produtos diferentes", summary.rows.length, "Itens vendidos no periodo", "PR")}
+      ${metric("Vendas com produtos", summary.sales, "Atendimentos com ao menos um produto", "VD")}
     </div>
     <section class="card pad" style="margin-top: 16px;">
       <label class="field">
         <span>Buscar produto</span>
         <input class="field-input search" data-search type="search" placeholder="Digite o nome do produto" />
       </label>
-      <p class="hint">${term ? `${products.length} produto(s) encontrado(s).` : "Digite parte do nome para localizar a quantidade vendida hoje."}</p>
+      <p class="hint">${term ? `${products.length} produto(s) encontrado(s).` : "Digite parte do nome para localizar as vendas no periodo selecionado."}</p>
     </section>
     <section class="card" style="margin-top: 16px;">
       <div class="card-head">
-        <h2 class="card-title">Produtos vendidos hoje</h2>
+        <h2 class="card-title">Produtos vendidos no periodo</h2>
         <strong>${products.length} produto(s)</strong>
       </div>
       ${
         products.length
           ? `<div class="table-wrap">
               <table>
-                <thead><tr><th>Produto</th><th>Categoria</th><th>Quantidade hoje</th><th>Vendas</th></tr></thead>
+                <thead><tr><th>Produto</th><th>Categoria</th><th>Quantidade no periodo</th><th>Vendas</th></tr></thead>
                 <tbody>
                   ${products
                     .map(
@@ -8039,7 +8172,7 @@ function renderProductSalesToday() {
                 </tbody>
               </table>
             </div>`
-          : `<div class="empty">${term ? "Nenhum produto com esse nome foi vendido hoje." : "Ainda nao ha produtos vendidos hoje."}</div>`
+          : `<div class="empty">${isLoading ? "Aguardando as vendas do periodo..." : term ? "Nenhum produto com esse nome foi vendido no periodo." : "Ainda nao ha produtos vendidos neste periodo."}</div>`
       }
     </section>
   `;
